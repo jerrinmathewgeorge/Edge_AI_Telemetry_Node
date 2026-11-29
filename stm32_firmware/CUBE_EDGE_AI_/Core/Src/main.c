@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <string.h>
+#include "i2c_diag.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -70,7 +71,7 @@ static void MX_UART4_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+#define I2C_DIAG_INTERVAL_MS 2000U
 /* USER CODE END 0 */
 
 /**
@@ -109,7 +110,12 @@ int main(void)
   MX_USB_PCD_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
-
+  const char boot_banner[] =
+      "\r\n=== Edge AI Telemetry Node (CUBE_EDGE_AI_) ===\r\n"
+      "Pins: I2C1 SCL=PA15 SDA=PB9 | UART4=PC10/PC11@115200 | VCP=USART3@115200\r\n";
+  HAL_UART_Transmit(&huart3, (const uint8_t *)boot_banner, (uint16_t)strlen(boot_banner), 100U);
+  i2c_diag_scan_once(&hi2c1, &huart3);
+  uint32_t last_diag_ms = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -119,6 +125,12 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    const uint32_t now_ms = HAL_GetTick();
+    if ((uint32_t)(now_ms - last_diag_ms) >= I2C_DIAG_INTERVAL_MS)
+    {
+      last_diag_ms = now_ms;
+      i2c_diag_scan_once(&hi2c1, &huart3);
+    }
   }
   /* USER CODE END 3 */
 }
