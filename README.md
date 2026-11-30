@@ -2,7 +2,7 @@
 
 **Project Status:**
 - **Host-Verified Scaffolds, DSP & TinyML Training (Completed):** Dual-MCU architecture, Python MQTT/TimescaleDB ingestion pipeline (4-byte CRC-8 framed state parser), ESP-IDF UART-to-MQTT gateway (`idf.py build` verified), zero-heap C++17 STM32 firmware modules (`StaticRingBuffer`, `EwmaBaselineFilter`, `tinyml_classifier.h`, Sensirion SHT45/SGP41 codec), reproducible training & quantization pipeline (`ml_training/train_tinyml.py`), and ASan/UBSan C++17 host tests (`test_pipeline`, `test_sensor_pipeline`, `test_tinyml`).
-- **Phase 2 — Target Silicon Integration (In Progress):** Live 1 Hz non-blocking `I2C1` DMA acquisition + `EwmaBaselineFilter` verified on `NUCLEO-F303ZE` (`387 us` CPU cycle time on `COM7`); ARM Cortex-M4F `Float32` vs. `INT8` `.map`/`arm-none-eabi-size` footprint & zero-heap link verified (**pending on-chip `DWT->CYCCNT` TinyML `ml_us` readout & Step 8 ESP32/TimescaleDB end-to-end run**).
+- **Phase 2 — Target Silicon Integration (In Progress):** Live 1 Hz non-blocking `I2C1` DMA acquisition + `EwmaBaselineFilter` + quantized `INT8` TinyML classifier verified live on `NUCLEO-F303ZE` (`COM7` @ `115200`, `Debug -O0` @ `72 MHz`: **`ml=408 us` / `max=409 us`** TinyML inference, **`tot=797–798 us`** full cycle including SGP41 decode, EWMA, and `UART4` TX); ARM Cortex-M4F `Float32` vs. `INT8` `.map`/`arm-none-eabi-size` footprint & zero-heap link verified (**ready for Step 8 ESP32/TimescaleDB end-to-end benchmarks**).
 - **Phase 3 — Future Roadmap:** STM32 GPIO wake-pin control for ESP32 deep-sleep power gating (`Wake-on-Anomaly`) once the always-on end-to-end pipeline is benchmarked.
 
 ## Overview
@@ -71,7 +71,13 @@ graph TD
 | EWMA + TinyML `Float32` (`5→16→8→2`) | `96.96%` | `74.90%` | **`0.000%`** | `91.69%` | **`98.89%`** |
 | EWMA + TinyML `INT8` (`5→16→8→2`) | **`97.09%`** | **`75.74%`** | **`0.000%`** | `91.69%` | **`98.89%`** *(99.808% parity with Float32)* |
 
-*(Live on-chip `NUCLEO-F303ZE` `DWT->CYCCNT` TinyML `ml_us` readout and Step 8 multi-hour desk ablation + ESP32/TimescaleDB latency pending next hardware run.)*
+### 3. Live Target Silicon Timing (`NUCLEO-F303ZE`, `DWT->CYCCNT` @ `72 MHz`, `Debug -O0`)
+Captured over ST-LINK VCP (`COM7` @ `115200` baud) across steady 1 Hz ambient telemetry (`T = 31.00–31.03 °C`, `RH = 64.49–64.59 %`, `VOC = 31443–31454`, `NOx = 17977–17996`):
+- **TinyML `INT8` Inference (`extract_features` + `5→16→8→2` MLP):** **`408 us`** (`max = 409 us`, **1 µs jitter**, > 2.4 kHz throughput headroom even without `-Os` optimization).
+- **Full Pipeline Cycle (SGP41 Decode + `StaticRingBuffer` + `EWMA` + `TinyML` + 4-byte CRC-8 `UART4` TX):** **`797–798 us`** (`0.80 ms` CPU time per 1 Hz cycle).
+- **False Alarms Over 202 Consecutive Ambient Cycles:** `0` (`p=00%`, `NORMAL`).
+
+*(Step 8 end-to-end `UART4` → ESP32 → MQTT → TimescaleDB latency & multi-hour kitchen/drift ablation pending hardware integration.)*
 
 ## Repository Layout
 

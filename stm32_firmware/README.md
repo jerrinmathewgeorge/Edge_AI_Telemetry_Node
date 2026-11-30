@@ -32,5 +32,5 @@ g++ -std=c++17 -Wall -Wextra -Werror -DTINYML_EXPORT_BOTH -I include tests/test_
 ## Phase 2 Target Silicon Checklist
 
 1. [x] Generated clean STM32CubeIDE (`STM32F303ZETx`) project (`CUBE_EDGE_AI_/`), wired `I2C1` DMA (`PA15`/`PB9`), `UART4` (`115200`), and `USART3`, and verified live `SHT45(0x44)` / `SGP41(0x59)` ACKs + 1 Hz `SensorPipeline` + EWMA (`387 us` CPU cycle on `COM7`).
-2. [x] Integrated static TinyML engine (`Float32` vs. `INT8`, `5113 B` `.text` + `571 B` static RAM for `pipeline_bridge.cpp.o` under `-Os`, zero `_sbrk`/`malloc`/`new`/`__aeabi_d*`).
-3. [ ] Flash & capture live on-chip `DWT->CYCCNT` TinyML `ml_us` latency on `COM7`, then complete Step 8 (`UART4` → ESP32 → TimescaleDB benchmarks & multi-hour drift ablation).
+2. [x] Integrated static TinyML engine (`Float32` vs. `INT8`, `5113 B` `.text` + `571 B` static RAM for `pipeline_bridge.cpp.o` under `-Os`, zero `_sbrk`/`malloc`/`new`/`__aeabi_d*`) and verified live on-chip `DWT->CYCCNT` execution on `NUCLEO-F303ZE` (`Debug -O0` @ `72 MHz`: **`ml=408 us` / `max=409 us`**, **`tot=797–798 us`**).
+3. [ ] Complete Step 8 (`UART4` → ESP32 → TimescaleDB end-to-end benchmarks & multi-hour drift/plume ablation).
