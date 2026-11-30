@@ -43,7 +43,7 @@ jobs:
         run: pip install -r telemetry_backend/requirements.txt
 
       - name: Compile-check Python modules
-        run: python -m py_compile telemetry_backend/mqtt_receiver.py telemetry_backend/mqtt_to_timescaledb.py telemetry_backend/test_parser.py
+        run: python -m py_compile telemetry_backend/mqtt_receiver.py telemetry_backend/mqtt_to_timescaledb.py telemetry_backend/serial_bench_logger.py telemetry_backend/test_parser.py
 
       - name: Run telemetry parser unit tests
         run: python -m unittest discover -s telemetry_backend -p "test_*.py" -v

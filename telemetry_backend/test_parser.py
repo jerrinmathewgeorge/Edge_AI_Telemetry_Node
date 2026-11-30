@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import mqtt_receiver  # noqa: E402
 import mqtt_to_timescaledb  # noqa: E402
+import serial_bench_logger  # noqa: E402
 
 
 def make_frame(seq_id: int, state_code: int) -> bytes:
@@ -90,6 +91,43 @@ class TestTelemetryParser(unittest.TestCase):
         self.assertEqual(len(cursor.rows), 2)
         self.assertEqual(cursor.rows[0][1][1:], (255, 0x00, "NORMAL"))
         self.assertEqual(cursor.rows[1][1][1:], (0, 0x01, "ANOMALY"))
+
+    def test_serial_bench_logger_parses_normal_and_fault_lines(self):
+        normal_line = (
+            "[SEQ=193][NORMAL 194/20] T=31.00C RH=64.50% VOC=31445 NOx=17993 | "
+            "EWMA=31409.00 res=36.00 | ML=I8 p=00% ml=408us(max=409us) | "
+            "UART4=[AA C1 00 67] | tot=797us"
+        )
+        parsed = serial_bench_logger.parse_stm32_line(normal_line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["seq"], 193)
+        self.assertEqual(parsed["state"], "NORMAL")
+        self.assertEqual(parsed["step"], "194/20")
+        self.assertAlmostEqual(parsed["temp_c"], 31.00)
+        self.assertAlmostEqual(parsed["rh_pct"], 64.50)
+        self.assertEqual(parsed["voc_raw"], 31445)
+        self.assertEqual(parsed["nox_raw"], 17993)
+        self.assertAlmostEqual(parsed["ewma_baseline"], 31409.00)
+        self.assertAlmostEqual(parsed["residual"], 36.00)
+        self.assertEqual(parsed["ml_mode"], "I8")
+        self.assertEqual(parsed["prob_pct"], 0)
+        self.assertEqual(parsed["ml_us"], 408)
+        self.assertEqual(parsed["max_ml_us"], 409)
+        self.assertEqual(parsed["uart4_hex"], "AA C1 00 67")
+        self.assertEqual(parsed["tot_us"], 797)
+
+        fault_line = "[SEQ=012][FAULT] UART4=[AA 0C FF E2] faults=1 I2C_err=0x04"
+        parsed_fault = serial_bench_logger.parse_stm32_line(fault_line)
+        self.assertIsNotNone(parsed_fault)
+        self.assertEqual(parsed_fault["seq"], 12)
+        self.assertEqual(parsed_fault["state"], "FAULT")
+        self.assertEqual(parsed_fault["faults"], 1)
+        self.assertEqual(parsed_fault["i2c_err"], "0x04")
+        self.assertEqual(parsed_fault["uart4_hex"], "AA 0C FF E2")
+
+        self.assertIsNone(serial_bench_logger.parse_stm32_line(""))
+        self.assertIsNone(serial_bench_logger.parse_stm32_line("=== Edge AI Telemetry Node ==="))
+        self.assertAlmostEqual(serial_bench_logger.percentile([10.0, 20.0, 30.0, 40.0], 50.0), 25.0)
 
 
 if __name__ == "__main__":

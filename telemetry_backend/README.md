@@ -6,9 +6,10 @@ Host-side ingestion pipeline for the **Edge AI Telemetry Node**. It subscribes t
 
 * `mqtt_receiver.py` — Lightweight console monitor subscribing to `MQTT_TOPIC` (decodes 4-byte CRC-8 frames as well as UTF-8/raw test inputs).
 * `mqtt_to_timescaledb.py` — CRC-8 verifying, sequence-tracking SQL ingestion bridge writing parsed events into `telemetry_events`.
-* `schema.sql` — TimescaleDB extension, `telemetry_events` table (`time`, `seq_id`, `state_code`, `state_label`), hypertable conversion, and query index.
+* `serial_bench_logger.py` — STM32 `USART3` CSV logger (`ml_us`, `tot_us`, `T`, `RH`, `VOC`, `NOx`, `EWMA`) with Windows `winsound` disconnect/stall beep alerts and optional `--mqtt-broker` `seq_id` latency correlation (`median`/`p95` ms).
+* `docker-compose.yml` & `schema.sql` — Local TimescaleDB (`timescale/timescaledb:latest-pg16`, auto-running `schema.sql`) + Grafana stack (`grafana/grafana:latest` on `:3000`).
 * `.env.example` — Template for MQTT broker and database environment variables.
-* `requirements.txt` — Python dependencies (`paho-mqtt`, `psycopg2-binary`).
+* `requirements.txt` — Python dependencies (`paho-mqtt`, `psycopg2-binary`, `pyserial`).
 
 ## Deterministic 4-Byte Frame Contract
 
@@ -47,9 +48,11 @@ For bench testing without binary framing, `mqtt_to_timescaledb.py` also accepts 
    psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -f schema.sql
    ```
 
-4. **Run the monitor or ingestion bridge:**
+4. **Run the monitor, DB bridge, or serial benchmark logger:**
    ```bash
    python mqtt_receiver.py
-   # or
+   # or TimescaleDB writer (with `docker compose up -d` running)
    python mqtt_to_timescaledb.py
+   # or log STM32 COM7 telemetry + end-to-end MQTT latency + disconnect alert beep
+   python serial_bench_logger.py --port COM7 --duration-min 30 --mqtt-broker localhost
    ```
