@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "sensor_pipeline.h"
+#include "tinyml_classifier.h"
 
 namespace {
 
@@ -18,12 +19,18 @@ struct FixedX100 {
     unsigned long frac;
 };
 
+using PipelineType = edge_ai::SensorPipeline<kRingCapacity>;
+
 struct BridgeContext {
     I2C_HandleTypeDef *hi2c = nullptr;
     UART_HandleTypeDef *huart_esp = nullptr;
     UART_HandleTypeDef *huart_dbg = nullptr;
+    const PipelineType *pipeline = nullptr;
     std::uint32_t cycles_per_us = 72U;
     std::uint32_t last_rx_cycles = 0U;
+    std::uint32_t last_ml_cycles = 0U;
+    std::uint32_t max_ml_cycles = 0U;
+    std::uint8_t last_anom_pct = 0U;
     bool frame_emitted = false;
     std::uint8_t last_frame[TELEMETRY_FRAME_SIZE_BYTES]{};
 };
@@ -140,24 +147,66 @@ edge_ai::PipelineConfig default_cfg() noexcept {
     return cfg;
 }
 
+telemetry_state_t hal_classify(void *ctx,
+                               const env_sample_t &sample,
+                               float voc_residual,
+                               bool warmed_up) noexcept {
+    auto *bridge = static_cast<BridgeContext *>(ctx);
+    if (!warmed_up || bridge == nullptr || bridge->pipeline == nullptr) {
+        if (bridge != nullptr) {
+            bridge->last_ml_cycles = 0U;
+            bridge->last_anom_pct = 0U;
+        }
+        return TELEMETRY_STATE_CALIBRATING;
+    }
+
+    const std::uint32_t start_cyc = DWT->CYCCNT;
+    const auto feats = edge_ai::tinyml::extract_features(
+        bridge->pipeline->ring_buffer(),
+        sample,
+        voc_residual,
+        bridge->pipeline->ewma().baseline());
+    const auto res = edge_ai::tinyml::classify(feats);
+    const std::uint32_t elapsed = static_cast<std::uint32_t>(DWT->CYCCNT - start_cyc);
+
+    bridge->last_ml_cycles = elapsed;
+    if (elapsed > bridge->max_ml_cycles) {
+        bridge->max_ml_cycles = elapsed;
+    }
+    const float pct_f = (res.anomaly_probability * 100.0f) + 0.5f;
+    bridge->last_anom_pct =
+        (pct_f >= 100.0f) ? 100U : ((pct_f <= 0.0f) ? 0U : static_cast<std::uint8_t>(pct_f));
+    return res.state;
+}
+
 edge_ai::PlatformOps default_ops() noexcept {
     edge_ai::PlatformOps ops{};
     ops.ctx = &g_bridge;
     ops.i2c_write_dma = hal_i2c_write_dma;
     ops.i2c_read_dma = hal_i2c_read_dma;
     ops.uart_send_frame = hal_uart_send_frame;
-    ops.classify_fn = nullptr;
+    ops.classify_fn = hal_classify;
     return ops;
 }
 
-edge_ai::SensorPipeline<kRingCapacity> g_pipeline(default_ops(), default_cfg());
+PipelineType g_pipeline(default_ops(), default_cfg());
+
+std::uint32_t cycles_to_us(std::uint32_t cycles) noexcept {
+    return (cycles + (g_bridge.cycles_per_us / 2U)) / g_bridge.cycles_per_us;
+}
 
 void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
-    char line[192];
+    char line[224];
     const std::uint8_t seq = g_bridge.last_frame[1];
     const auto state = static_cast<telemetry_state_t>(g_bridge.last_frame[2]);
-    const std::uint32_t us =
-        (g_bridge.last_rx_cycles + (g_bridge.cycles_per_us / 2U)) / g_bridge.cycles_per_us;
+    const std::uint32_t tot_us = cycles_to_us(g_bridge.last_rx_cycles);
+    const std::uint32_t ml_us = cycles_to_us(g_bridge.last_ml_cycles);
+    const std::uint32_t max_us = cycles_to_us(g_bridge.max_ml_cycles);
+#if TINYML_USE_INT8
+    const char *ml_mode = "I8";
+#else
+    const char *ml_mode = "F32";
+#endif
 
     if (state == TELEMETRY_STATE_SENSOR_FAULT) {
         const unsigned long i2c_err =
@@ -191,7 +240,8 @@ void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
 
     std::snprintf(line, sizeof(line),
                   "[SEQ=%03u][%s %lu/%lu] T=%s%lu.%02luC RH=%lu.%02lu%% VOC=%u NOx=%u | "
-                  "EWMA=%lu.%02lu res=%s%lu.%02lu | UART4=[%02X %02X %02X %02X] | %luus\r\n",
+                  "EWMA=%lu.%02lu res=%s%lu.%02lu | ML=%s p=%02u%% ml=%luus(max=%luus) | "
+                  "UART4=[%02X %02X %02X %02X] | tot=%luus\r\n",
                   static_cast<unsigned>(seq),
                   lbl,
                   static_cast<unsigned long>((cond_done < cfg.conditioning_cycles)
@@ -206,11 +256,15 @@ void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
                   static_cast<unsigned>(latest.sgp41_nox_raw),
                   base.whole, base.frac,
                   res.sign, res.whole, res.frac,
+                  ml_mode,
+                  static_cast<unsigned>(g_bridge.last_anom_pct),
+                  static_cast<unsigned long>(ml_us),
+                  static_cast<unsigned long>(max_us),
                   static_cast<unsigned>(g_bridge.last_frame[0]),
                   static_cast<unsigned>(g_bridge.last_frame[1]),
                   static_cast<unsigned>(g_bridge.last_frame[2]),
                   static_cast<unsigned>(g_bridge.last_frame[3]),
-                  static_cast<unsigned long>(us));
+                  static_cast<unsigned long>(tot_us));
     dbg_print(line);
 }
 
@@ -224,8 +278,12 @@ void pipeline_init(I2C_HandleTypeDef *hi2c,
     g_bridge.hi2c = hi2c;
     g_bridge.huart_esp = huart_esp;
     g_bridge.huart_dbg = huart_dbg;
+    g_bridge.pipeline = &g_pipeline;
     g_bridge.frame_emitted = false;
     g_bridge.last_rx_cycles = 0U;
+    g_bridge.last_ml_cycles = 0U;
+    g_bridge.max_ml_cycles = 0U;
+    g_bridge.last_anom_pct = 0U;
 
     const std::uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -237,7 +295,7 @@ void pipeline_init(I2C_HandleTypeDef *hi2c,
     enable_dwt_cycle_counter();
     const std::uint32_t now_ms = HAL_GetTick();
     g_pipeline.reset(now_ms);
-    dbg_print("SensorPipeline DMA FSM ready (10s SGP41 conditioning -> EWMA @ 1Hz)\r\n");
+    dbg_print("SensorPipeline DMA FSM ready (10s SGP41 cond -> EWMA + TinyML INT8 @ 1Hz)\r\n");
     g_pipeline.trigger_sample(now_ms);
 }
 

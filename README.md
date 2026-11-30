@@ -1,8 +1,8 @@
 # Edge AI Telemetry Node
 
 **Project Status:**
-- **Host-Verified Scaffolds & DSP Logic (Completed):** Dual-MCU architecture, Python MQTT/TimescaleDB ingestion pipeline (4-byte CRC-8 framed state parser), ESP-IDF UART-to-MQTT gateway scaffold, and zero-heap C++17 STM32 firmware modules (`StaticRingBuffer`, `EwmaBaselineFilter`, Sensirion SHT45/SGP41 CRC-8 codec, and host unit tests).
-- **Phase 2 — Target Silicon Integration (In Progress):** Non-blocking STM32 DMA I2C state machine (`sensor_pipeline.h`), STM32CubeIDE target build (`STM32F303ZETx`), Edge Impulse environmental model `.map` footprint verification, and live desk hardware benchmarks.
+- **Host-Verified Scaffolds, DSP & TinyML Training (Completed):** Dual-MCU architecture, Python MQTT/TimescaleDB ingestion pipeline (4-byte CRC-8 framed state parser), ESP-IDF UART-to-MQTT gateway (`idf.py build` verified), zero-heap C++17 STM32 firmware modules (`StaticRingBuffer`, `EwmaBaselineFilter`, `tinyml_classifier.h`, Sensirion SHT45/SGP41 codec), reproducible training & quantization pipeline (`ml_training/train_tinyml.py`), and ASan/UBSan C++17 host tests (`test_pipeline`, `test_sensor_pipeline`, `test_tinyml`).
+- **Phase 2 — Target Silicon Integration (In Progress):** Live 1 Hz non-blocking `I2C1` DMA acquisition + `EwmaBaselineFilter` verified on `NUCLEO-F303ZE` (`387 us` CPU cycle time on `COM7`); ARM Cortex-M4F `Float32` vs. `INT8` `.map`/`arm-none-eabi-size` footprint & zero-heap link verified (**pending on-chip `DWT->CYCCNT` TinyML `ml_us` readout & Step 8 ESP32/TimescaleDB end-to-end run**).
 - **Phase 3 — Future Roadmap:** STM32 GPIO wake-pin control for ESP32 deep-sleep power gating (`Wake-on-Anomaly`) once the always-on end-to-end pipeline is benchmarked.
 
 ## Overview
@@ -49,13 +49,34 @@ graph TD
 
 1. **Zero Dynamic Allocation:** No `malloc`/`free` or heap-backed containers in the firmware pipeline. Ring buffers, codecs, and EWMA state are statically allocated at compile time.
 2. **Non-Blocking Acquisition Target:** Hardware-timer and DMA-driven I2C acquisition (avoiding `HAL_Delay` polling loops in the main loop).
-3. **Bounded Memory Footprint Target:** Static TinyML inference budget bounded to **< 2 KB RAM** and **< 15 KB Flash** (informed by an earlier 1.4 KB RAM / 12.1 KB Flash Float32 Edge Impulse prototype; environmental `.map` verification is part of Phase 2).
+3. **Bounded Memory Footprint (ARM `.map` Verified for TinyML + Bridge):** Static TinyML inference budget bounded to **< 2 KB RAM** and **< 15 KB Flash**. On STM32F303ZE (`arm-none-eabi-g++ 14.3.rel1`, `-Os`), the entire `pipeline_bridge.cpp.o` module (including `SensorPipeline<32U>`, `StaticRingBuffer<32U>`, `EwmaBaselineFilter`, and `5→16→8→2` **INT8** MLP) uses **`5113 B` `.text`/`.rodata`**, **`44 B` `.data`**, and **`527 B` `.bss`** (`571 B` total static RAM; weight parameters reduced **64.6%** from `1040 B` Float32 to `368 B` INT8), with zero `malloc`/`_sbrk` references in `pipeline_bridge.cpp.o`. Full `CUBE_EDGE_AI_.elf` (`-Os`, INT8) = **`25616 B` text / `132 B` data / `3684 B` bss**.
 4. **Physical-Layer Compensation:** SHT45 temperature and relative humidity are encoded per Sensirion Table 12 and cross-fed directly into SGP41 measurement commands (`0x26 0x19`) prior to EWMA filtering.
 5. **Air-Gapped Deterministic UART Framing:** The STM32 compute core remains physically isolated from Wi-Fi/TCP/IP. Raw sensor readings never leave STM32 SRAM; only a fixed **4-byte CRC-8 state frame** (`[0xAA][SEQ_ID][STATE_FLAG][CRC8]`) crosses `UART4` at `115200` baud for integrity validation and dropped-frame detection.
 
+## Benchmarks (Current Status)
+
+### 1. ARM Cortex-M4F Build Footprint (`arm-none-eabi-g++ 14.3.rel1`)
+| Build Configuration | Quantization | `pipeline_bridge.o` Flash (`.text`) | `pipeline_bridge.o` RAM (`.data+.bss`) | Full ELF (`.text` / `.data` / `.bss`) | Dynamic Heap in Pipeline |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `Debug (-O0)` | `Float32` | `10898 B` | `571 B` (`44+527`) | `51612 / 132 / 3684 B` | `0` (verified via `nm`) |
+| `Debug (-O0)` | `INT8` | `11236 B` | `571 B` (`44+527`) | `51948 / 132 / 3684 B` | `0` (verified via `nm`) |
+| `Release (-Os)` | `Float32` | `5286 B` | `571 B` (`44+527`) | `25788 / 132 / 3684 B` | `0` (verified via `nm`) |
+| `Release (-Os)` | `INT8` | **`5113 B`** | **`571 B`** (`44+527`) | **`25616 / 132 / 3684 B`** | **`0` (verified via `nm`)** |
+
+### 2. Drift Ablation & Quantization Parity (Held-Out Synthetic Test Split, 14,096 Samples)
+| Pipeline | Accuracy | F1 | Diurnal Drift FPR | Sample Recall | Plume Event Recall |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Static Raw VOC Threshold | `39.93%` | `10.54%` | `57.851%` | `71.49%` | `85.56%` |
+| EWMA + Static Threshold (`|res|>450`) | `84.77%` | `37.46%` | `2.876%` | `92.12%` | `97.78%` |
+| EWMA + TinyML `Float32` (`5→16→8→2`) | `96.96%` | `74.90%` | **`0.000%`** | `91.69%` | **`98.89%`** |
+| EWMA + TinyML `INT8` (`5→16→8→2`) | **`97.09%`** | **`75.74%`** | **`0.000%`** | `91.69%` | **`98.89%`** *(99.808% parity with Float32)* |
+
+*(Live on-chip `NUCLEO-F303ZE` `DWT->CYCCNT` TinyML `ml_us` readout and Step 8 multi-hour desk ablation + ESP32/TimescaleDB latency pending next hardware run.)*
+
 ## Repository Layout
 
-* `stm32_firmware/` — Zero-heap C++17 headers (`telemetry_protocol.h`, `ring_buffer.h`, `ewma_filter.h`, `sensirion_codec.h`) and host `g++` unit/drift tests (`tests/test_pipeline.cpp`).
+* `stm32_firmware/` — Zero-heap C++17 headers (`telemetry_protocol.h`, `ring_buffer.h`, `ewma_filter.h`, `sensirion_codec.h`, `sensor_pipeline.h`, `tinyml_classifier.h`, `tinyml_model_weights.h`), STM32CubeIDE target project (`CUBE_EDGE_AI_/`), and host `g++` tests (`tests/test_pipeline.cpp`, `tests/test_sensor_pipeline.cpp`, `tests/test_tinyml.cpp`).
+* `ml_training/` — Reproducible Python training, symmetric per-layer INT8 quantization, and held-out drift ablation (`train_tinyml.py`, `benchmark_results.json`).
 * `esp32_gateway/` — ESP-IDF UART-to-MQTT coprocessor firmware (`UART_NUM_2` stream framer → Mosquitto MQTT).
 * `telemetry_backend/` — Python `paho-mqtt` subscriber, TimescaleDB ingestion bridge, and SQL schema (`telemetry_events`).
 

@@ -23,6 +23,9 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -I stm32_firmware/include stm32_firmware/tests/test_sensor_pipeline.cpp -o /tmp/edge_ai_ci/test_fsm
           /tmp/edge_ai_ci/test_fsm
+          g++ -std=c++17 -Wall -Wextra -Werror -DTINYML_EXPORT_BOTH -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I stm32_firmware/include stm32_firmware/tests/test_tinyml.cpp -o /tmp/edge_ai_ci/test_tinyml
+          /tmp/edge_ai_ci/test_tinyml
 
   telemetry_backend_tests:
     name: Telemetry Backend Python Checks

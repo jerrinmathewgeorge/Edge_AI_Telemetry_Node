@@ -1,0 +1,41 @@
+{
+  "architecture": "5->16->8->2 ReLU MLP",
+  "train_samples": 14096,
+  "test_samples": 14096,
+  "test_positives": 698,
+  "metrics": {
+    "static_raw_threshold": {
+      "accuracy_pct": 39.933314415437,
+      "f1_pct": 10.544109878499736,
+      "drift_fpr_pct": 57.85092697692017,
+      "anomaly_recall_pct": 71.48997134670488,
+      "event_recall_pct": 85.55555555555556
+    },
+    "ewma_static_threshold": {
+      "accuracy_pct": 84.76872871736663,
+      "f1_pct": 37.459947567725024,
+      "drift_fpr_pct": 2.875520242149073,
+      "anomaly_recall_pct": 92.12034383954155,
+      "event_recall_pct": 97.77777777777777
+    },
+    "ewma_tinyml_float32": {
+      "accuracy_pct": 96.95658342792282,
+      "f1_pct": 74.89760093622002,
+      "drift_fpr_pct": 0.0,
+      "anomaly_recall_pct": 91.69054441260745,
+      "event_recall_pct": 98.88888888888889
+    },
+    "ewma_tinyml_int8": {
+      "accuracy_pct": 97.09137343927355,
+      "f1_pct": 75.7396449704142,
+      "drift_fpr_pct": 0.0,
+      "anomaly_recall_pct": 91.69054441260745,
+      "event_recall_pct": 98.88888888888889,
+      "f32_agreement_pct": 99.80845629965948
+    }
+  },
+  "weight_bytes": {
+    "float32_weights_plus_biases": 1000,
+    "int8_weights_plus_scales_biases": 340
+  }
+}
