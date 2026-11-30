@@ -84,5 +84,5 @@ graph TD
 
 * **Hardware:** STM32 Nucleo-F303ZE, ESP32 DevKit V1, Sensirion SGP41, Sensirion SHT45.
 * **Firmware:** Bare-Metal C/C++17, STM32 HAL/LL, ESP-IDF.
-* **AI & DSP:** Edge Impulse (TinyML), Exponentially Weighted Moving Average (EWMA) C++ filters, Sensirion CRC-8 (`0x31`).
+* **AI & DSP:** Bare-Metal C++17 TinyML (`Float32`/`INT8` MLP trained with `scikit-learn`, decoupled `PlatformOps::classify_fn` hook compatible with Edge Impulse/TFLM), Exponentially Weighted Moving Average (EWMA) C++ filters, Sensirion CRC-8 (`0x31`).
 * **Telemetry Pipeline:** Python, Mosquitto (MQTT), TimescaleDB (PostgreSQL), Grafana.
