@@ -134,6 +134,63 @@ void enable_dwt_cycle_counter() noexcept {
     g_bridge.cycles_per_us = (hclk_hz >= 1000000U) ? (hclk_hz / 1000000U) : 1U;
 }
 
+void dwt_delay_us(std::uint32_t us) noexcept {
+    const std::uint32_t ticks = us * g_bridge.cycles_per_us;
+    const std::uint32_t start = DWT->CYCCNT;
+    while (static_cast<std::uint32_t>(DWT->CYCCNT - start) < ticks) {
+    }
+}
+
+void recover_i2c_bus(I2C_HandleTypeDef *hi2c) noexcept {
+    if (hi2c == nullptr) {
+        return;
+    }
+
+    if (hi2c->hdmatx != nullptr) {
+        (void)HAL_DMA_Abort(hi2c->hdmatx);
+    }
+    if (hi2c->hdmarx != nullptr) {
+        (void)HAL_DMA_Abort(hi2c->hdmarx);
+    }
+
+    const std::uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    g_irq_tx_done = 0U;
+    g_irq_rx_done = 0U;
+    g_irq_err = 0U;
+    __set_PRIMASK(primask);
+
+    (void)HAL_I2C_DeInit(hi2c);
+
+    if (hi2c->Instance == I2C1) {
+        __HAL_RCC_I2C1_FORCE_RESET();
+        __HAL_RCC_I2C1_RELEASE_RESET();
+        __HAL_RCC_GPIOA_CLK_ENABLE();
+
+        /* Clock SCL (PA15) 9 times to release any sensor left holding SDA low. */
+        GPIO_InitTypeDef scl_gpio{};
+        scl_gpio.Pin = GPIO_PIN_15;
+        scl_gpio.Mode = GPIO_MODE_OUTPUT_OD;
+        scl_gpio.Pull = GPIO_NOPULL;
+        scl_gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+        HAL_GPIO_Init(GPIOA, &scl_gpio);
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
+        dwt_delay_us(5U);
+        for (int pulse = 0; pulse < 9; ++pulse) {
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
+            dwt_delay_us(5U);
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
+            dwt_delay_us(5U);
+        }
+        HAL_GPIO_DeInit(GPIOA, GPIO_PIN_15);
+    }
+
+    if (HAL_I2C_Init(hi2c) == HAL_OK) {
+        (void)HAL_I2CEx_ConfigAnalogFilter(hi2c, I2C_ANALOGFILTER_ENABLE);
+        (void)HAL_I2CEx_ConfigDigitalFilter(hi2c, 0U);
+    }
+}
+
 edge_ai::PipelineConfig default_cfg() noexcept {
     edge_ai::PipelineConfig cfg{};
     cfg.sample_period_ms = 1000U;
@@ -221,6 +278,12 @@ void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
                       static_cast<unsigned long>(g_pipeline.fault_count()),
                       i2c_err);
         dbg_print(line);
+        if (g_bridge.hi2c != nullptr &&
+            (HAL_I2C_GetState(g_bridge.hi2c) != HAL_I2C_STATE_READY ||
+             HAL_I2C_GetError(g_bridge.hi2c) != HAL_I2C_ERROR_NONE)) {
+            recover_i2c_bus(g_bridge.hi2c);
+            dbg_print("  [I2C1] Bus/DMA auto-recovery complete\r\n");
+        }
         return;
     }
 
