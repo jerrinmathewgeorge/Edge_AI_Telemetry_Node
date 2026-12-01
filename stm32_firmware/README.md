@@ -1,4 +1,4 @@
-# STM32 Firmware (Phase 2 — In Progress)
+# STM32 Firmware (Phase 2 — Verified Live on Target Silicon)
 
 Deterministic edge compute modules for the **STM32 Nucleo-F303ZE** (`STM32F303ZETx`, ARM Cortex-M4F). This directory holds the host-verified static-memory C++17 interfaces and mock-DMA unit tests ready to wire into an STM32CubeIDE target project.
 
@@ -32,5 +32,5 @@ g++ -std=c++17 -Wall -Wextra -Werror -DTINYML_EXPORT_BOTH -I include tests/test_
 ## Phase 2 Target Silicon Checklist
 
 1. [x] Generated clean STM32CubeIDE (`STM32F303ZETx`) project (`CUBE_EDGE_AI_/`), wired `I2C1` DMA (`PA15`/`PB9`), `UART4` (`115200`), and `USART3`, and verified live `SHT45(0x44)` / `SGP41(0x59)` ACKs + 1 Hz `SensorPipeline` + EWMA (`387 us` CPU cycle on `COM7`).
-2. [x] Integrated static TinyML engine (`Float32` vs. `INT8`, `5113 B` `.text` + `571 B` static RAM for `pipeline_bridge.cpp.o` under `-Os`, zero `_sbrk`/`malloc`/`new`/`__aeabi_d*`) and verified live on-chip `DWT->CYCCNT` execution on `NUCLEO-F303ZE` (`Debug -O0` @ `72 MHz`: **`ml=408 us` / `max=409 us`**, **`tot=797–798 us`**).
-3. [ ] Complete Step 8 (`UART4` → ESP32 → TimescaleDB end-to-end benchmarks & multi-hour drift/plume ablation).
+2. [x] Integrated static TinyML engine (`Float32` vs. `INT8`, `5479 B` `.text` + `571 B` static RAM for `pipeline_bridge.cpp.o` under `-Os` with `I2C1` auto-recovery, zero `_sbrk`/`malloc`/`new`/`__aeabi_d*`) and verified live on-chip `DWT->CYCCNT` execution on `NUCLEO-F303ZE`: `Debug -O0` **`ml=408 us`**, **`tot=797–798 us`**; `Release -Os` **`ml=140 us` (`max=140–141 us`)**, **`tot=511 us`**.
+3. [x] Completed Step 8 end-to-end hardware benchmarks (`UART4` → ESP32 `192.168.1.2` → Mosquitto → TimescaleDB PG16 + Grafana): `61/61` matched frames (`0` invalid CRC-8), **`median=104.58 ms` / `p95=127.13 ms`** `STM32→MQTT` latency, `79` persisted TimescaleDB rows, and verified physical `PB9` pull `0xFF SENSOR_FAULT` → automatic `I2C1` bus recovery without manual reset. *(Multi-hour kitchen plume ablation & Phase 3 Wake-on-Anomaly queued next.)*

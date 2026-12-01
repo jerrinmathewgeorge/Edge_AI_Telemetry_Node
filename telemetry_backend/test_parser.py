@@ -129,6 +129,26 @@ class TestTelemetryParser(unittest.TestCase):
         self.assertIsNone(serial_bench_logger.parse_stm32_line("=== Edge AI Telemetry Node ==="))
         self.assertAlmostEqual(serial_bench_logger.percentile([10.0, 20.0, 30.0, 40.0], 50.0), 25.0)
 
+    def test_correlator_bidirectional_and_baud_compensation(self):
+        corr = serial_bench_logger.MqttLatencyCorrelator("localhost", 1883, "edge_ai/telemetry", baud=115200)
+
+        # Case 1: STM32 serial line finishes before MQTT packet arrives.
+        # 115 bytes @ 115200 baud (8N1 = 10 bits/byte) -> 9.9826 ms USART3 serialization delay.
+        corr.record_stm32_seq(10, 100.010, line_bytes=115)
+        with corr._lock:
+            tx_ts = corr._pending_seq_ts.pop(10)
+            corr._record_pair(tx_ts, 100.015)
+
+        # Case 2: MQTT packet arrives BEFORE USART3 newline completes on host.
+        with corr._lock:
+            corr._pending_mqtt_ts[11] = 200.008
+        corr.record_stm32_seq(11, 200.012, line_bytes=115)  # est UART4 tx ~ 200.002017
+
+        self.assertEqual(corr.matched_count, 2)
+        self.assertEqual(len(corr.latencies_ms), 2)
+        self.assertAlmostEqual(corr.latencies_ms[0], 14.9826, places=2)
+        self.assertAlmostEqual(corr.latencies_ms[1], 5.9826, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

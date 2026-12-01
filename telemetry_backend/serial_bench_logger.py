@@ -131,16 +131,24 @@ def alert_disconnect(muted: bool = False) -> None:
 class MqttLatencyCorrelator:
     """Matches STM32 seq_id timestamps against received MQTT frames on the same host."""
 
-    def __init__(self, broker: str, port: int, topic: str) -> None:
+    def __init__(self, broker: str, port: int, topic: str, baud: int = 115200) -> None:
         self.broker = broker
         self.port = port
         self.topic = topic
+        self.baud = baud
         self._lock = threading.Lock()
         self._pending_seq_ts: dict[int, float] = {}
+        self._pending_mqtt_ts: dict[int, float] = {}
         self.latencies_ms: list[float] = []
         self.matched_count = 0
         self.invalid_mqtt_frames = 0
         self._client: Any = None
+
+    def _record_pair(self, tx_ts: float, rx_ts: float) -> None:
+        rtt_ms = (rx_ts - tx_ts) * 1000.0
+        if -5.0 <= rtt_ms <= 5000.0:
+            self.latencies_ms.append(max(0.0, rtt_ms))
+            self.matched_count += 1
 
     def start(self) -> None:
         import paho.mqtt.client as mqtt  # pylint: disable=import-outside-toplevel
@@ -162,10 +170,9 @@ class MqttLatencyCorrelator:
             with self._lock:
                 tx_ts = self._pending_seq_ts.pop(seq_id, None)
                 if tx_ts is not None:
-                    rtt_ms = (rx_ts - tx_ts) * 1000.0
-                    if rtt_ms >= 0.0:
-                        self.latencies_ms.append(rtt_ms)
-                        self.matched_count += 1
+                    self._record_pair(tx_ts, rx_ts)
+                else:
+                    self._pending_mqtt_ts[seq_id] = rx_ts
 
         self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self._client.on_connect = on_connect
@@ -173,9 +180,15 @@ class MqttLatencyCorrelator:
         self._client.connect(self.broker, self.port, keepalive=60)
         self._client.loop_start()
 
-    def record_stm32_seq(self, seq_id: int, perf_ts: float) -> None:
+    def record_stm32_seq(self, seq_id: int, perf_ts: float, line_bytes: int = 0) -> None:
+        offset_s = (line_bytes * 10.0) / self.baud if (line_bytes > 0 and self.baud > 0) else 0.0
+        uart_tx_est = perf_ts - offset_s
         with self._lock:
-            self._pending_seq_ts[seq_id] = perf_ts
+            rx_ts = self._pending_mqtt_ts.pop(seq_id, None)
+            if rx_ts is not None:
+                self._record_pair(uart_tx_est, rx_ts)
+            else:
+                self._pending_seq_ts[seq_id] = uart_tx_est
 
     def stop(self) -> None:
         if self._client is not None:
@@ -215,7 +228,7 @@ def run_logger(args: argparse.Namespace) -> int:
 
     correlator: MqttLatencyCorrelator | None = None
     if args.mqtt_broker:
-        correlator = MqttLatencyCorrelator(args.mqtt_broker, args.mqtt_port, args.mqtt_topic)
+        correlator = MqttLatencyCorrelator(args.mqtt_broker, args.mqtt_port, args.mqtt_topic, baud=args.baud)
         correlator.start()
 
     state_counts: dict[str, int] = {}
@@ -261,7 +274,7 @@ def run_logger(args: argparse.Namespace) -> int:
                 last_rx_ts = now
                 stall_alerted = False
                 if correlator is not None:
-                    correlator.record_stm32_seq(parsed["seq"], time.perf_counter())
+                    correlator.record_stm32_seq(parsed["seq"], time.perf_counter(), line_bytes=len(raw))
 
                 row = {"iso_utc": datetime.now(timezone.utc).isoformat(), **parsed}
                 writer.writerow(row)
