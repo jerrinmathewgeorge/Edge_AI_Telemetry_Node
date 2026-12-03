@@ -27,8 +27,13 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: ${GF_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GF_PASS:-admin}
+      PGUSER: ${PGUSER:-postgres}
+      PGDATABASE: ${PGDATABASE:-postgres}
+      PGPASSWORD: ${PGPASSWORD:-edge_ai_local}
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       timescaledb:
         condition: service_healthy

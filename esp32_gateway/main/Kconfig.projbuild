@@ -30,4 +30,20 @@ menu "Edge AI Gateway Configuration"
         help
             ESP32 GPIO connected to STM32 UART TX.
 
+    config EDGE_AI_DATA_COLLECTION_MODE
+        bool "Lab Data Collection Mode (16-byte 0xBB raw calibration frames)"
+        default n
+        help
+            Default is disabled (n): strict 4-byte CRC-8 state frames only.
+            Enable (y) temporarily during kitchen/lab dataset capture to forward
+            16-byte 0xBB raw SHT45+SGP41 calibration frames to EDGE_AI_RAW_MQTT_TOPIC.
+
+    config EDGE_AI_RAW_MQTT_TOPIC
+        string "Raw Calibration MQTT Topic"
+        depends on EDGE_AI_DATA_COLLECTION_MODE
+        default "edge_ai/raw_train"
+        help
+            MQTT topic receiving 16-byte 0xBB calibration frames when lab
+            data collection mode is enabled.
+
 endmenu

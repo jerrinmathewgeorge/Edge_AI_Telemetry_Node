@@ -1,12 +1,16 @@
 """Unit tests for Edge AI Telemetry Node MQTT parser and SQL bridge logic."""
 
+import json
 import os
+import struct
 import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+import mqtt_raw_dataset_logger  # noqa: E402
 import mqtt_receiver  # noqa: E402
 import mqtt_to_timescaledb  # noqa: E402
 import serial_bench_logger  # noqa: E402
@@ -16,6 +20,34 @@ def make_frame(seq_id: int, state_code: int) -> bytes:
     """Build a valid 4-byte [0xAA][SEQ][STATE][CRC8] frame."""
     header = bytes([0xAA, seq_id & 0xFF, state_code & 0xFF])
     return header + bytes([mqtt_to_timescaledb.compute_crc8(header)])
+
+
+def make_raw_frame(
+    seq_id: int,
+    state_code: int,
+    temp_c_x100: int,
+    rh_pct_x100: int,
+    voc_raw: int,
+    nox_raw: int,
+    ewma_baseline: int,
+    prob_pct: int,
+    flags: int,
+) -> bytes:
+    """Build a valid 16-byte 0xBB lab calibration frame."""
+    body = struct.pack(
+        ">BBBhHHHHBB",
+        0xBB,
+        seq_id & 0xFF,
+        state_code & 0xFF,
+        temp_c_x100,
+        rh_pct_x100,
+        voc_raw,
+        nox_raw,
+        ewma_baseline,
+        prob_pct,
+        flags,
+    )
+    return body + bytes([mqtt_to_timescaledb.compute_crc8(body)])
 
 
 class FakeCursor:
@@ -148,6 +180,42 @@ class TestTelemetryParser(unittest.TestCase):
         self.assertEqual(len(corr.latencies_ms), 2)
         self.assertAlmostEqual(corr.latencies_ms[0], 14.9826, places=2)
         self.assertAlmostEqual(corr.latencies_ms[1], 5.9826, places=2)
+
+    def test_raw_calibration_frame_parser_and_dashboard_json(self):
+        frame = make_raw_frame(
+            seq_id=29,
+            state_code=0x01,
+            temp_c_x100=-250,
+            rh_pct_x100=6842,
+            voc_raw=30880,
+            nox_raw=18110,
+            ewma_baseline=31520,
+            prob_pct=92,
+            flags=0x03,
+        )
+        parsed = mqtt_raw_dataset_logger.parse_raw_calibration_frame(frame)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["seq"], 29)
+        self.assertEqual(parsed["state"], "ANOMALY")
+        self.assertAlmostEqual(parsed["temp_c"], -2.50)
+        self.assertAlmostEqual(parsed["rh_pct"], 68.42)
+        self.assertEqual(parsed["voc_raw"], 30880)
+        self.assertEqual(parsed["nox_raw"], 18110)
+        self.assertEqual(parsed["ewma_baseline"], 31520)
+        self.assertEqual(parsed["prob_pct"], 92)
+        self.assertTrue(parsed["warmed_up"])
+        self.assertTrue(parsed["int8_mode"])
+
+        bad_crc = frame[:15] + bytes([frame[15] ^ 0x01])
+        bad_sync = b"\xAA" + frame[1:]
+        self.assertIsNone(mqtt_raw_dataset_logger.parse_raw_calibration_frame(bad_crc))
+        self.assertIsNone(mqtt_raw_dataset_logger.parse_raw_calibration_frame(bad_sync))
+        self.assertIsNone(mqtt_raw_dataset_logger.parse_raw_calibration_frame(frame[:15]))
+
+        dash_path = Path(__file__).resolve().parent / "grafana" / "dashboards" / "edge_ai_telemetry.json"
+        dash = json.loads(dash_path.read_text(encoding="utf-8"))
+        self.assertEqual(dash["uid"], "edge-ai-telemetry-node")
+        self.assertGreaterEqual(len(dash["panels"]), 5)
 
 
 if __name__ == "__main__":

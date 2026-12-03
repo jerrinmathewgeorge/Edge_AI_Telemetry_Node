@@ -252,6 +252,58 @@ std::uint32_t cycles_to_us(std::uint32_t cycles) noexcept {
     return (cycles + (g_bridge.cycles_per_us / 2U)) / g_bridge.cycles_per_us;
 }
 
+#if EDGE_AI_DATA_COLLECTION_MODE
+std::int16_t clamp_temp_x100(float temp_c) noexcept {
+    if (!std::isfinite(temp_c)) {
+        return 0;
+    }
+    const float scaled = (temp_c >= 0.0f) ? ((temp_c * 100.0f) + 0.5f) : ((temp_c * 100.0f) - 0.5f);
+    if (scaled >= 32767.0f) {
+        return 32767;
+    }
+    if (scaled <= -32768.0f) {
+        return -32768;
+    }
+    return static_cast<std::int16_t>(scaled);
+}
+
+std::uint16_t clamp_u16(float value) noexcept {
+    if (!std::isfinite(value) || value <= 0.0f) {
+        return 0U;
+    }
+    const float rounded = value + 0.5f;
+    if (rounded >= 65535.0f) {
+        return 65535U;
+    }
+    return static_cast<std::uint16_t>(rounded);
+}
+
+void emit_raw_calibration_frame(std::uint8_t seq,
+                                telemetry_state_t state,
+                                const env_sample_t &sample,
+                                float ewma_base,
+                                std::uint8_t prob_pct) noexcept {
+    if (g_bridge.huart_esp == nullptr) {
+        return;
+    }
+    telemetry_raw_sample_t raw{};
+    raw.seq_id = seq;
+    raw.state = state;
+    raw.temp_c_x100 = clamp_temp_x100(sample.temp_c);
+    raw.rh_pct_x100 = clamp_u16(sample.rel_humidity_pct * 100.0f);
+    raw.voc_raw = sample.sgp41_voc_raw;
+    raw.nox_raw = sample.sgp41_nox_raw;
+    raw.ewma_baseline = clamp_u16(ewma_base);
+    raw.prob_pct = prob_pct;
+    raw.flags = static_cast<std::uint8_t>(
+        (g_pipeline.ewma().is_warmed_up() ? TELEMETRY_RAW_FLAG_WARMED_UP : 0U) |
+        (TINYML_USE_INT8 ? TELEMETRY_RAW_FLAG_INT8_MODE : 0U));
+    std::uint8_t raw_frame[TELEMETRY_RAW_FRAME_SIZE_BYTES]{};
+    telemetry_pack_raw_frame(&raw, raw_frame);
+    HAL_UART_Transmit(g_bridge.huart_esp, raw_frame, TELEMETRY_RAW_FRAME_SIZE_BYTES, 20U);
+}
+#endif
+
 void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
     char line[224];
     const std::uint8_t seq = g_bridge.last_frame[1];
@@ -296,6 +348,9 @@ void print_emitted_cycle(const edge_ai::PipelineConfig &cfg) noexcept {
     const FixedX100 t = to_fixed_x100(latest.temp_c);
     const FixedX100 rh = to_fixed_x100(latest.rel_humidity_pct);
     const float base_f = g_pipeline.ewma().baseline();
+#if EDGE_AI_DATA_COLLECTION_MODE
+    emit_raw_calibration_frame(seq, state, latest, base_f, g_bridge.last_anom_pct);
+#endif
     const FixedX100 base = to_fixed_x100(base_f);
     const FixedX100 res = to_fixed_x100(static_cast<float>(latest.sgp41_voc_raw) - base_f);
     const std::uint32_t cond_done = g_pipeline.conditioning_done();

@@ -7,10 +7,13 @@ Generates:
 
 from __future__ import annotations
 
+import argparse
+import csv
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score
@@ -385,9 +388,9 @@ inline constexpr std::int8_t kW3Int8[kNumClasses * kHidden2] = {{
 
 def compute_metrics(preds: np.ndarray, labels: np.ndarray, scenarios: np.ndarray) -> Dict[str, float]:
     drift_mask = scenarios == 0
-    drift_fpr = float(np.mean(preds[drift_mask] == 1)) * 100.0
+    drift_fpr = (float(np.mean(preds[drift_mask] == 1)) * 100.0) if np.any(drift_mask) else 0.0
     pos_mask = labels == 1
-    anomaly_recall = float(np.mean(preds[pos_mask] == 1)) * 100.0
+    anomaly_recall = (float(np.mean(preds[pos_mask] == 1)) * 100.0) if np.any(pos_mask) else 0.0
     return {
         "accuracy_pct": float(accuracy_score(labels, preds)) * 100.0,
         "f1_pct": float(f1_score(labels, preds, zero_division=0)) * 100.0,
@@ -425,27 +428,251 @@ def compute_event_recall(
     return (100.0 * detected_events / total_events) if total_events > 0 else 0.0
 
 
-def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    weights_header = repo_root / "stm32_firmware" / "include" / "tinyml_model_weights.h"
-    results_json = repo_root / "ml_training" / "benchmark_results.json"
+_AMBIENT_LABELS = {"", "ambient", "normal", "0", "none", "baseline", "drift"}
 
-    x_train, y_train, _, _, _ = build_split(seed=101, n_drift=6, n_mixed=10, seq_len=900)
-    x_test, y_test, voc_raw_test, scen_test, test_records = build_split(seed=202, n_drift=6, n_mixed=10, seq_len=900)
 
-    mean = np.median(x_train[y_train == 0], axis=0).astype(np.float32)
+def load_real_csv(csv_path: Path) -> SequenceData:
+    """Load real SHT45+SGP41 samples from mqtt_raw_dataset_logger.py or serial_bench_logger.py CSV."""
+    temps: List[float] = []
+    rhs: List[float] = []
+    vocs: List[float] = []
+    noxs: List[float] = []
+    labels: List[int] = []
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fp:
+        reader = csv.DictReader(fp)
+        for row in reader:
+            state = (row.get("state") or "").strip().upper()
+            if state in {"FAULT", "SENSOR_FAULT"}:
+                continue
+            try:
+                t_val = float(row["temp_c"])
+                rh_val = float(row["rh_pct"])
+                voc_val = float(row["voc_raw"])
+                nox_val = float(row["nox_raw"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if "event_label" in row and row["event_label"] is not None:
+                raw_lbl = row["event_label"].strip().lower()
+                is_anom = 0 if raw_lbl in _AMBIENT_LABELS else 1
+            else:
+                is_anom = 1 if state == "ANOMALY" else 0
+
+            temps.append(t_val)
+            rhs.append(rh_val)
+            vocs.append(voc_val)
+            noxs.append(nox_val)
+            labels.append(is_anom)
+
+    if len(vocs) < WARMUP_SAMPLES + 2:
+        raise ValueError(
+            f"{csv_path} only yielded {len(vocs)} valid samples; need at least {WARMUP_SAMPLES + 2}."
+        )
+
+    return SequenceData(
+        temp_c=np.array(temps, dtype=np.float64),
+        rh_pct=np.array(rhs, dtype=np.float64),
+        voc_raw=np.array(vocs, dtype=np.float64),
+        nox_raw=np.array(noxs, dtype=np.float64),
+        labels=np.array(labels, dtype=np.int32),
+        scenario="mixed_events",
+    )
+
+
+def _parse_c_array(text: str, name: str, dtype: Any, shape: Tuple[int, ...]) -> np.ndarray:
+    m = re.search(rf"\b{re.escape(name)}\b[^=]*=\s*\{{([^}}]*)\}}", text, flags=re.DOTALL)
+    if not m:
+        raise ValueError(f"Could not find array '{name}' in weights header")
+    tokens = re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", m.group(1))
+    arr = np.array([float(tok) for tok in tokens], dtype=dtype)
+    return arr.reshape(shape)
+
+
+def _parse_c_scalar(text: str, name: str) -> np.float32:
+    m = re.search(rf"\b{re.escape(name)}\b\s*=\s*([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)f?", text)
+    if not m:
+        raise ValueError(f"Could not find scalar '{name}' in weights header")
+    return np.float32(float(m.group(1)))
+
+
+def load_weights_from_header(header_path: Path) -> Dict[str, Any]:
+    """Parse currently exported Float32 & INT8 MLP weights from tinyml_model_weights.h."""
+    text = header_path.read_text(encoding="utf-8")
+    return {
+        "mean": _parse_c_array(text, "kFeatureMean", np.float32, (5,)),
+        "inv_std": _parse_c_array(text, "kFeatureInvStd", np.float32, (5,)),
+        "b1": _parse_c_array(text, "kBias1", np.float32, (16,)),
+        "b2": _parse_c_array(text, "kBias2", np.float32, (8,)),
+        "b3": _parse_c_array(text, "kBias3", np.float32, (2,)),
+        "w1": _parse_c_array(text, "kW1Float32", np.float32, (16, 5)),
+        "w2": _parse_c_array(text, "kW2Float32", np.float32, (8, 16)),
+        "w3": _parse_c_array(text, "kW3Float32", np.float32, (2, 8)),
+        "w1_i8": _parse_c_array(text, "kW1Int8", np.int8, (16, 5)),
+        "w2_i8": _parse_c_array(text, "kW2Int8", np.int8, (8, 16)),
+        "w3_i8": _parse_c_array(text, "kW3Int8", np.int8, (2, 8)),
+        "w1_s": _parse_c_scalar(text, "kW1Scale"),
+        "w2_s": _parse_c_scalar(text, "kW2Scale"),
+        "w3_s": _parse_c_scalar(text, "kW3Scale"),
+    }
+
+
+def _evaluate_pipelines(
+    x_eval: np.ndarray,
+    y_eval: np.ndarray,
+    voc_raw_eval: np.ndarray,
+    scen_eval: np.ndarray,
+    eval_records: List[Dict],
+    raw_ref: float,
+    weights: Dict[str, Any],
+    title: str,
+) -> Dict[str, Any]:
+    static_raw_pred = (np.abs(voc_raw_eval - raw_ref) > 1500.0).astype(np.int32)
+    ewma_thresh_pred = (np.abs(x_eval[:, 0]) > FALLBACK_VOC_THRESHOLD).astype(np.int32)
+
+    logits_f32 = mlp_forward_float32(
+        x_eval,
+        weights["mean"],
+        weights["inv_std"],
+        weights["w1"],
+        weights["b1"],
+        weights["w2"],
+        weights["b2"],
+        weights["w3"],
+        weights["b3"],
+    )
+    f32_pred = (logits_f32[:, 1] > logits_f32[:, 0]).astype(np.int32)
+
+    logits_i8 = mlp_forward_int8(
+        x_eval,
+        weights["mean"],
+        weights["inv_std"],
+        weights["w1_i8"],
+        weights["w1_s"],
+        weights["b1"],
+        weights["w2_i8"],
+        weights["w2_s"],
+        weights["b2"],
+        weights["w3_i8"],
+        weights["w3_s"],
+        weights["b3"],
+    )
+    i8_pred = (logits_i8[:, 1] > logits_i8[:, 0]).astype(np.int32)
+    agreement_pct = float(np.mean(f32_pred == i8_pred)) * 100.0
+
+    m_static = compute_metrics(static_raw_pred, y_eval, scen_eval)
+    m_ewma = compute_metrics(ewma_thresh_pred, y_eval, scen_eval)
+    m_f32 = compute_metrics(f32_pred, y_eval, scen_eval)
+    m_i8 = compute_metrics(i8_pred, y_eval, scen_eval)
+
+    m_static["event_recall_pct"] = compute_event_recall(
+        eval_records, lambda r: (np.abs(r["raw_voc"] - raw_ref) > 1500.0).astype(np.int32)
+    )
+    m_ewma["event_recall_pct"] = compute_event_recall(
+        eval_records, lambda r: (np.abs(r["feats"][:, 0]) > FALLBACK_VOC_THRESHOLD).astype(np.int32)
+    )
+    m_f32["event_recall_pct"] = compute_event_recall(
+        eval_records,
+        lambda r: (
+            mlp_forward_float32(
+                r["feats"],
+                weights["mean"],
+                weights["inv_std"],
+                weights["w1"],
+                weights["b1"],
+                weights["w2"],
+                weights["b2"],
+                weights["w3"],
+                weights["b3"],
+            )[:, 1]
+            > mlp_forward_float32(
+                r["feats"],
+                weights["mean"],
+                weights["inv_std"],
+                weights["w1"],
+                weights["b1"],
+                weights["w2"],
+                weights["b2"],
+                weights["w3"],
+                weights["b3"],
+            )[:, 0]
+        ).astype(np.int32),
+    )
+    m_i8["event_recall_pct"] = compute_event_recall(
+        eval_records,
+        lambda r: (
+            mlp_forward_int8(
+                r["feats"],
+                weights["mean"],
+                weights["inv_std"],
+                weights["w1_i8"],
+                weights["w1_s"],
+                weights["b1"],
+                weights["w2_i8"],
+                weights["w2_s"],
+                weights["b2"],
+                weights["w3_i8"],
+                weights["w3_s"],
+                weights["b3"],
+            )[:, 1]
+            > mlp_forward_int8(
+                r["feats"],
+                weights["mean"],
+                weights["inv_std"],
+                weights["w1_i8"],
+                weights["w1_s"],
+                weights["b1"],
+                weights["w2_i8"],
+                weights["w2_s"],
+                weights["b2"],
+                weights["w3_i8"],
+                weights["w3_s"],
+                weights["b3"],
+            )[:, 0]
+        ).astype(np.int32),
+    )
+    m_i8["f32_agreement_pct"] = agreement_pct
+
+    print(f"=== {title} ===")
+    print(f"Samples: {len(y_eval)} | Negatives: {int(np.sum(y_eval == 0))} | Positives: {int(np.sum(y_eval == 1))}")
+    print(f"{'Pipeline':34s} | {'Acc%':>6s} | {'F1%':>6s} | {'NegFPR%':>9s} | {'Recall%':>7s} | {'EvRec%':>6s}")
+    print("-" * 85)
+    for name, m in [
+        ("Static Raw VOC Threshold", m_static),
+        ("EWMA + Static Thresh (|res|>450)", m_ewma),
+        ("EWMA + TinyML Float32 (5-16-8-2)", m_f32),
+        ("EWMA + TinyML INT8   (5-16-8-2)", m_i8),
+    ]:
+        print(
+            f"{name:34s} | {m['accuracy_pct']:6.2f} | {m['f1_pct']:6.2f} | "
+            f"{m['drift_fpr_pct']:9.3f} | {m['anomaly_recall_pct']:7.2f} | {m['event_recall_pct']:6.2f}"
+        )
+    print(f"Float32 vs INT8 Prediction Agreement: {agreement_pct:.3f}%")
+    return {
+        "static_raw_threshold": m_static,
+        "ewma_static_threshold": m_ewma,
+        "ewma_tinyml_float32": m_f32,
+        "ewma_tinyml_int8": m_i8,
+    }
+
+
+def _fit_and_quantize(x_train: np.ndarray, y_train: np.ndarray) -> Dict[str, Any]:
+    neg_rows = x_train[y_train == 0]
+    if len(neg_rows) == 0:
+        neg_rows = x_train
+    mean = np.median(neg_rows, axis=0).astype(np.float32)
     scale = np.maximum(np.percentile(np.abs(x_train - mean), 90, axis=0), 1.0).astype(np.float32)
     inv_std = (1.0 / scale).astype(np.float32)
-
     x_train_norm = np.clip((x_train - mean) * inv_std, -8.0, 8.0).astype(np.float32)
 
-    # Balance class weighting via positive sample replication so moderate (~500-1500 tick)
-    # VOC spikes get equal gradient weight alongside large multi-thousand-tick plumes.
     pos_idx = np.where(y_train == 1)[0]
-    rep_pos_x = np.repeat(x_train_norm[pos_idx], 10, axis=0)
-    rep_pos_y = np.repeat(y_train[pos_idx], 10, axis=0)
-    x_fit = np.vstack([x_train_norm, rep_pos_x])
-    y_fit = np.concatenate([y_train, rep_pos_y])
+    if len(pos_idx) > 0:
+        rep_pos_x = np.repeat(x_train_norm[pos_idx], 10, axis=0)
+        rep_pos_y = np.repeat(y_train[pos_idx], 10, axis=0)
+        x_fit = np.vstack([x_train_norm, rep_pos_x])
+        y_fit = np.concatenate([y_train, rep_pos_y])
+    else:
+        x_fit, y_fit = x_train_norm, y_train
 
     clf = MLPClassifier(
         hidden_layer_sizes=(16, 8),
@@ -461,72 +688,123 @@ def main() -> None:
     b1 = clf.intercepts_[0].astype(np.float32)
     w2 = clf.coefs_[1].T.astype(np.float32)
     b2 = clf.intercepts_[1].astype(np.float32)
-    # sklearn binary MLP outputs 1 logit: logit_pos = w_out . h + b_out -> expand to [0, logit_pos] softmax pair
-    w3_pos = clf.coefs_[2].T.astype(np.float32)  # shape (1, 8)
-    b3_pos = clf.intercepts_[2].astype(np.float32)  # shape (1,)
+    w3_pos = clf.coefs_[2].T.astype(np.float32)
+    b3_pos = clf.intercepts_[2].astype(np.float32)
     w3 = np.vstack([-0.5 * w3_pos, 0.5 * w3_pos]).astype(np.float32)
     b3 = np.array([-0.5 * float(b3_pos[0]), 0.5 * float(b3_pos[0])], dtype=np.float32)
 
     w1_i8, w1_s = quantize_weight(w1)
     w2_i8, w2_s = quantize_weight(w2)
     w3_i8, w3_s = quantize_weight(w3)
+    return {
+        "mean": mean,
+        "inv_std": inv_std,
+        "w1": w1,
+        "b1": b1,
+        "w2": w2,
+        "b2": b2,
+        "w3": w3,
+        "b3": b3,
+        "w1_i8": w1_i8,
+        "w1_s": w1_s,
+        "w2_i8": w2_i8,
+        "w2_s": w2_s,
+        "w3_i8": w3_i8,
+        "w3_s": w3_s,
+    }
 
-    # Evaluate baselines + Float32 + INT8 on held-out test split
-    # 1) Static Raw VOC threshold without EWMA (baseline around ~30750 ticks, +/- 1500 band)
-    static_raw_pred = (np.abs(voc_raw_test - 30750.0) > 1500.0).astype(np.int32)
-    # 2) EWMA + Static residual threshold (|res| > 450)
-    ewma_thresh_pred = (np.abs(x_test[:, 0]) > FALLBACK_VOC_THRESHOLD).astype(np.int32)
-    # 3) EWMA + TinyML Float32
-    logits_f32 = mlp_forward_float32(x_test, mean, inv_std, w1, b1, w2, b2, w3, b3)
-    f32_pred = (logits_f32[:, 1] > logits_f32[:, 0]).astype(np.int32)
-    # 4) EWMA + TinyML INT8
-    logits_i8 = mlp_forward_int8(x_test, mean, inv_std, w1_i8, w1_s, b1, w2_i8, w2_s, b2, w3_i8, w3_s, b3)
-    i8_pred = (logits_i8[:, 1] > logits_i8[:, 0]).astype(np.int32)
 
-    agreement_pct = float(np.mean(f32_pred == i8_pred)) * 100.0
+def run_eval_real_csv(csv_path: Path, weights_header: Path, out_json: Path | None) -> None:
+    seq = load_real_csv(csv_path)
+    feats, _, valid = extract_sequence_features(seq)
+    x_eval = feats[valid]
+    y_eval = seq.labels[valid]
+    voc_eval = seq.voc_raw[valid].astype(np.float32)
+    scen_eval = np.where(y_eval == 0, 0, 1).astype(np.int32)
+    rec = [{"scenario": "mixed", "raw_voc": voc_eval, "feats": x_eval, "labels": y_eval}]
 
-    m_static = compute_metrics(static_raw_pred, y_test, scen_test)
-    m_ewma = compute_metrics(ewma_thresh_pred, y_test, scen_test)
-    m_f32 = compute_metrics(f32_pred, y_test, scen_test)
-    m_i8 = compute_metrics(i8_pred, y_test, scen_test)
-
-    m_static["event_recall_pct"] = compute_event_recall(
-        test_records, lambda r: (np.abs(r["raw_voc"] - 30750.0) > 1500.0).astype(np.int32)
+    neg_voc = voc_eval[y_eval == 0]
+    raw_ref = float(np.median(neg_voc[: min(len(neg_voc), 60)])) if len(neg_voc) > 0 else float(voc_eval[0])
+    weights = load_weights_from_header(weights_header)
+    metrics = _evaluate_pipelines(
+        x_eval, y_eval, voc_eval, scen_eval, rec, raw_ref, weights,
+        f"Real Silicon CSV Evaluation ({csv_path.name})",
     )
-    m_ewma["event_recall_pct"] = compute_event_recall(
-        test_records, lambda r: (np.abs(r["feats"][:, 0]) > FALLBACK_VOC_THRESHOLD).astype(np.int32)
-    )
-    m_f32["event_recall_pct"] = compute_event_recall(
-        test_records,
-        lambda r: (
-            mlp_forward_float32(r["feats"], mean, inv_std, w1, b1, w2, b2, w3, b3)[:, 1]
-            > mlp_forward_float32(r["feats"], mean, inv_std, w1, b1, w2, b2, w3, b3)[:, 0]
-        ).astype(np.int32),
-    )
-    m_i8["event_recall_pct"] = compute_event_recall(
-        test_records,
-        lambda r: (
-            mlp_forward_int8(r["feats"], mean, inv_std, w1_i8, w1_s, b1, w2_i8, w2_s, b2, w3_i8, w3_s, b3)[:, 1]
-            > mlp_forward_int8(r["feats"], mean, inv_std, w1_i8, w1_s, b1, w2_i8, w2_s, b2, w3_i8, w3_s, b3)[:, 0]
-        ).astype(np.int32),
-    )
-    m_i8["f32_agreement_pct"] = agreement_pct
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps({"csv": str(csv_path), "samples": int(len(y_eval)), "metrics": metrics}, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {out_json}")
 
-    print("=== TinyML Training & Drift Ablation (Held-Out Test Split) ===")
-    print(f"Train samples: {len(y_train)} | Test samples: {len(y_test)} (positives={int(np.sum(y_test))})")
-    print(f"{'Pipeline':34s} | {'Acc%':>6s} | {'F1%':>6s} | {'DriftFPR%':>9s} | {'Recall%':>7s} | {'EvRec%':>6s}")
-    print("-" * 85)
-    for name, m in [
-        ("Static Raw VOC Threshold", m_static),
-        ("EWMA + Static Thresh (|res|>450)", m_ewma),
-        ("EWMA + TinyML Float32 (5-16-8-2)", m_f32),
-        ("EWMA + TinyML INT8   (5-16-8-2)", m_i8),
-    ]:
-        print(
-            f"{name:34s} | {m['accuracy_pct']:6.2f} | {m['f1_pct']:6.2f} | "
-            f"{m['drift_fpr_pct']:9.3f} | {m['anomaly_recall_pct']:7.2f} | {m['event_recall_pct']:6.2f}"
+
+def run_train_real_csv(
+    csv_path: Path,
+    weights_header: Path,
+    mix_synthetic: bool,
+    export_hdr: bool,
+    out_json: Path | None,
+) -> None:
+    seq = load_real_csv(csv_path)
+    feats, _, valid = extract_sequence_features(seq)
+    x_real = feats[valid]
+    y_real = seq.labels[valid]
+    voc_real = seq.voc_raw[valid].astype(np.float32)
+
+    split = int(len(y_real) * 0.70)
+    if split < 10 or (len(y_real) - split) < 5:
+        raise ValueError(f"Need more real samples for 70/30 chronological split (got {len(y_real)} valid samples).")
+
+    x_train, y_train = x_real[:split], y_real[:split]
+    x_test, y_test, voc_test = x_real[split:], y_real[split:], voc_real[split:]
+
+    if mix_synthetic:
+        x_syn, y_syn, _, _, _ = build_split(seed=303, n_drift=4, n_mixed=0, seq_len=600)
+        x_train = np.vstack([x_train, x_syn])
+        y_train = np.concatenate([y_train, y_syn])
+
+    weights = _fit_and_quantize(x_train, y_train)
+    scen_test = np.where(y_test == 0, 0, 1).astype(np.int32)
+    rec = [{"scenario": "mixed", "raw_voc": voc_test, "feats": x_test, "labels": y_test}]
+    train_neg_voc = voc_real[:split][y_train[:split] == 0]
+    raw_ref = float(np.median(train_neg_voc)) if len(train_neg_voc) > 0 else float(voc_real[0])
+
+    metrics = _evaluate_pipelines(
+        x_test, y_test, voc_test, scen_test, rec, raw_ref, weights,
+        f"Held-Out 30% Real Silicon Split ({csv_path.name})",
+    )
+    if export_hdr:
+        export_header(
+            weights_header,
+            weights["mean"], weights["inv_std"],
+            weights["w1"], weights["b1"], weights["w2"], weights["b2"], weights["w3"], weights["b3"],
+            weights["w1_i8"], weights["w1_s"], weights["w2_i8"], weights["w2_s"], weights["w3_i8"], weights["w3_s"],
         )
-    print(f"Float32 vs INT8 Prediction Agreement: {agreement_pct:.3f}%")
+        print(f"Wrote {weights_header}")
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "mode": "train_real_csv",
+            "csv": str(csv_path),
+            "mix_synthetic": mix_synthetic,
+            "train_samples": int(len(y_train)),
+            "test_samples": int(len(y_test)),
+            "test_positives": int(np.sum(y_test == 1)),
+            "metrics": metrics,
+        }
+        out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {out_json}")
+
+
+def run_synthetic_default(weights_header: Path, results_json: Path) -> None:
+    x_train, y_train, _, _, _ = build_split(seed=101, n_drift=6, n_mixed=10, seq_len=900)
+    x_test, y_test, voc_raw_test, scen_test, test_records = build_split(seed=202, n_drift=6, n_mixed=10, seq_len=900)
+    weights = _fit_and_quantize(x_train, y_train)
+    metrics = _evaluate_pipelines(
+        x_test, y_test, voc_raw_test, scen_test, test_records, 30750.0, weights,
+        "TinyML Training & Drift Ablation (Held-Out Test Split)",
+    )
+    m_f32 = metrics["ewma_tinyml_float32"]
+    m_i8 = metrics["ewma_tinyml_int8"]
+    agreement_pct = float(m_i8["f32_agreement_pct"])
 
     assert m_f32["drift_fpr_pct"] <= 1.0, f"Float32 Drift FPR too high: {m_f32['drift_fpr_pct']}"
     assert m_i8["drift_fpr_pct"] <= 1.0, f"INT8 Drift FPR too high: {m_i8['drift_fpr_pct']}"
@@ -537,15 +815,19 @@ def main() -> None:
     assert agreement_pct >= 98.0, f"Float32 vs INT8 agreement too low: {agreement_pct}"
 
     sanity_x = np.array(
-        [
-            [85.0, 10.0, 90.0, 5.0, 0.2],
-            [-1200.0, -900.0, 800.0, 0.0, 0.0],
-            [1200.0, 900.0, 800.0, 0.0, 0.0],
-        ],
+        [[85.0, 10.0, 90.0, 5.0, 0.2], [-1200.0, -900.0, 800.0, 0.0, 0.0], [1200.0, 900.0, 800.0, 0.0, 0.0]],
         dtype=np.float32,
     )
-    sanity_f32 = mlp_forward_float32(sanity_x, mean, inv_std, w1, b1, w2, b2, w3, b3)
-    sanity_i8 = mlp_forward_int8(sanity_x, mean, inv_std, w1_i8, w1_s, b1, w2_i8, w2_s, b2, w3_i8, w3_s, b3)
+    sanity_f32 = mlp_forward_float32(
+        sanity_x, weights["mean"], weights["inv_std"],
+        weights["w1"], weights["b1"], weights["w2"], weights["b2"], weights["w3"], weights["b3"],
+    )
+    sanity_i8 = mlp_forward_int8(
+        sanity_x, weights["mean"], weights["inv_std"],
+        weights["w1_i8"], weights["w1_s"], weights["b1"],
+        weights["w2_i8"], weights["w2_s"], weights["b2"],
+        weights["w3_i8"], weights["w3_s"], weights["b3"],
+    )
     sanity_f32_pred = (sanity_f32[:, 1] > sanity_f32[:, 0]).astype(int).tolist()
     sanity_i8_pred = (sanity_i8[:, 1] > sanity_i8[:, 0]).astype(int).tolist()
     print(f"Sanity [steady, -1200, +1200] F32={sanity_f32_pred} INT8={sanity_i8_pred}")
@@ -554,43 +836,48 @@ def main() -> None:
 
     export_header(
         weights_header,
-        mean,
-        inv_std,
-        w1,
-        b1,
-        w2,
-        b2,
-        w3,
-        b3,
-        w1_i8,
-        w1_s,
-        w2_i8,
-        w2_s,
-        w3_i8,
-        w3_s,
+        weights["mean"], weights["inv_std"],
+        weights["w1"], weights["b1"], weights["w2"], weights["b2"], weights["w3"], weights["b3"],
+        weights["w1_i8"], weights["w1_s"], weights["w2_i8"], weights["w2_s"], weights["w3_i8"], weights["w3_s"],
     )
-
     payload = {
         "architecture": "5->16->8->2 ReLU MLP",
         "train_samples": int(len(y_train)),
         "test_samples": int(len(y_test)),
         "test_positives": int(np.sum(y_test)),
-        "metrics": {
-            "static_raw_threshold": m_static,
-            "ewma_static_threshold": m_ewma,
-            "ewma_tinyml_float32": m_f32,
-            "ewma_tinyml_int8": m_i8,
-        },
+        "metrics": metrics,
         "weight_bytes": {
-            "float32_weights_plus_biases": int((w1.size + w2.size + w3.size + b1.size + b2.size + b3.size) * 4),
-            "int8_weights_plus_scales_biases": int(
-                (w1_i8.size + w2_i8.size + w3_i8.size) + (b1.size + b2.size + b3.size + 3) * 4
-            ),
+            "float32_weights_plus_biases": int((weights["w1"].size + weights["w2"].size + weights["w3"].size + weights["b1"].size + weights["b2"].size + weights["b3"].size) * 4),
+            "int8_weights_plus_scales_biases": int((weights["w1_i8"].size + weights["w2_i8"].size + weights["w3_i8"].size) + (weights["b1"].size + weights["b2"].size + weights["b3"].size + 3) * 4),
         },
     }
     results_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {weights_header}")
     print(f"Wrote {results_json}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train/evaluate TinyML SGP41+SHT45 MLP for STM32.")
+    parser.add_argument("--eval-real-csv", default="", help="Evaluate current header weights on real CSV")
+    parser.add_argument("--train-real-csv", default="", help="Retrain on real CSV using 70/30 chronological split")
+    parser.add_argument("--mix-synthetic", action="store_true", help="Augment real train split with synthetic drift negatives")
+    parser.add_argument("--export-header", action="store_true", help="Overwrite tinyml_model_weights.h when retraining on real CSV")
+    parser.add_argument("--out-json", default="", help="Optional JSON metrics path for real eval/train")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    weights_header = repo_root / "stm32_firmware" / "include" / "tinyml_model_weights.h"
+    results_json = repo_root / "ml_training" / "benchmark_results.json"
+    out_json = Path(args.out_json) if args.out_json else None
+
+    if args.eval_real_csv and args.train_real_csv:
+        raise ValueError("Pass only one of --eval-real-csv or --train-real-csv.")
+    if args.eval_real_csv:
+        run_eval_real_csv(Path(args.eval_real_csv), weights_header, out_json)
+    elif args.train_real_csv:
+        run_train_real_csv(Path(args.train_real_csv), weights_header, args.mix_synthetic, args.export_header, out_json)
+    else:
+        run_synthetic_default(weights_header, results_json)
 
 
 if __name__ == "__main__":

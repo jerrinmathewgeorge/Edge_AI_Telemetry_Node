@@ -14,6 +14,8 @@
 
 namespace s = edge_ai::sensirion;
 
+static_assert(EDGE_AI_DATA_COLLECTION_MODE == 0,
+              "Production default must disable raw data collection");
 static_assert(sizeof(edge_ai::StaticRingBuffer<env_sample_t, 32>) < TELEMETRY_MAX_MODEL_RAM_BYTES,
               "Static ring buffer exceeds RAM budget");
 static_assert(sizeof(edge_ai::EwmaBaselineFilter) <= 32U,
@@ -98,6 +100,51 @@ void test_uart_framing() {
     assert(telemetry_unpack_frame(bad_state, &seq, &state) == 0);
 }
 
+void test_raw_calibration_framing() {
+    telemetry_raw_sample_t sample{};
+    sample.seq_id = 17U;
+    sample.state = TELEMETRY_STATE_ANOMALY;
+    sample.temp_c_x100 = -425;  // -4.25 C tests signed big-endian roundtrip
+    sample.rh_pct_x100 = 6458U;
+    sample.voc_raw = 31612U;
+    sample.nox_raw = 17854U;
+    sample.ewma_baseline = 31590U;
+    sample.prob_pct = 94U;
+    sample.flags = TELEMETRY_RAW_FLAG_WARMED_UP | TELEMETRY_RAW_FLAG_INT8_MODE;
+
+    std::uint8_t raw[TELEMETRY_RAW_FRAME_SIZE_BYTES]{};
+    telemetry_pack_raw_frame(&sample, raw);
+    assert(raw[0] == TELEMETRY_RAW_FRAME_SYNC_BYTE);
+
+    telemetry_raw_sample_t unpacked{};
+    assert(telemetry_unpack_raw_frame(raw, &unpacked) == 1);
+    assert(unpacked.seq_id == 17U);
+    assert(unpacked.state == TELEMETRY_STATE_ANOMALY);
+    assert(unpacked.temp_c_x100 == -425);
+    assert(unpacked.rh_pct_x100 == 6458U);
+    assert(unpacked.voc_raw == 31612U);
+    assert(unpacked.nox_raw == 17854U);
+    assert(unpacked.ewma_baseline == 31590U);
+    assert(unpacked.prob_pct == 94U);
+    assert(unpacked.flags == (TELEMETRY_RAW_FLAG_WARMED_UP | TELEMETRY_RAW_FLAG_INT8_MODE));
+
+    std::uint8_t bad_crc[TELEMETRY_RAW_FRAME_SIZE_BYTES]{};
+    std::copy(std::begin(raw), std::end(raw), std::begin(bad_crc));
+    bad_crc[15] ^= 0x01U;
+    assert(telemetry_unpack_raw_frame(bad_crc, &unpacked) == 0);
+
+    std::uint8_t bad_sync[TELEMETRY_RAW_FRAME_SIZE_BYTES]{};
+    std::copy(std::begin(raw), std::end(raw), std::begin(bad_sync));
+    bad_sync[0] = TELEMETRY_FRAME_SYNC_BYTE;
+    assert(telemetry_unpack_raw_frame(bad_sync, &unpacked) == 0);
+
+    std::uint8_t bad_state[TELEMETRY_RAW_FRAME_SIZE_BYTES]{};
+    std::copy(std::begin(raw), std::end(raw), std::begin(bad_state));
+    bad_state[2] = 0x77U;
+    bad_state[15] = telemetry_crc8(bad_state, 15U);
+    assert(telemetry_unpack_raw_frame(bad_state, &unpacked) == 0);
+}
+
 void test_static_ring_buffer() {
     edge_ai::StaticRingBuffer<env_sample_t, 4> rb;
     assert(rb.empty());
@@ -153,6 +200,7 @@ void test_diurnal_drift_and_voc_spike() {
 int main() {
     test_sensirion_codec();
     test_uart_framing();
+    test_raw_calibration_framing();
     test_static_ring_buffer();
     test_diurnal_drift_and_voc_spike();
     std::cout << "ALL_PIPELINE_TESTS_PASSED\n";

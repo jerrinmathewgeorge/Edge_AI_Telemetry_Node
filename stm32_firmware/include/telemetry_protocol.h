@@ -21,6 +21,16 @@ extern "C" {
 #define TELEMETRY_FRAME_SYNC_BYTE       0xAAU
 #define TELEMETRY_FRAME_SIZE_BYTES      4U
 
+/* Optional lab-only 16-byte calibration frame [0xBB][...][CRC8] (off in production). */
+#ifndef EDGE_AI_DATA_COLLECTION_MODE
+#define EDGE_AI_DATA_COLLECTION_MODE    0
+#endif
+
+#define TELEMETRY_RAW_FRAME_SYNC_BYTE   0xBBU
+#define TELEMETRY_RAW_FRAME_SIZE_BYTES  16U
+#define TELEMETRY_RAW_FLAG_WARMED_UP    0x01U
+#define TELEMETRY_RAW_FLAG_INT8_MODE    0x02U
+
 /**
  * @brief Abstracted state flags carried inside the 4-byte UART air-gap frame.
  *
@@ -102,6 +112,78 @@ static inline int telemetry_unpack_frame(const uint8_t frame[TELEMETRY_FRAME_SIZ
     }
     *out_seq_id = frame[1];
     *out_state = (telemetry_state_t)frame[2];
+    return 1;
+}
+
+typedef struct {
+    uint8_t seq_id;
+    telemetry_state_t state;
+    int16_t temp_c_x100;
+    uint16_t rh_pct_x100;
+    uint16_t voc_raw;
+    uint16_t nox_raw;
+    uint16_t ewma_baseline;
+    uint8_t prob_pct;
+    uint8_t flags;
+} telemetry_raw_sample_t;
+
+static inline void telemetry_pack_u16_be(uint8_t* dst, uint16_t val) {
+    dst[0] = (uint8_t)(val >> 8U);
+    dst[1] = (uint8_t)(val & 0xFFU);
+}
+
+static inline uint16_t telemetry_unpack_u16_be(const uint8_t* src) {
+    return (uint16_t)(((uint16_t)src[0] << 8U) | (uint16_t)src[1]);
+}
+
+/**
+ * @brief Pack a 16-byte lab calibration frame [0xBB][...][CRC8].
+ */
+static inline void telemetry_pack_raw_frame(const telemetry_raw_sample_t* s,
+                                            uint8_t out_frame[TELEMETRY_RAW_FRAME_SIZE_BYTES]) {
+    if (s == NULL || out_frame == NULL) {
+        return;
+    }
+    out_frame[0] = TELEMETRY_RAW_FRAME_SYNC_BYTE;
+    out_frame[1] = s->seq_id;
+    out_frame[2] = (uint8_t)s->state;
+    telemetry_pack_u16_be(&out_frame[3], (uint16_t)s->temp_c_x100);
+    telemetry_pack_u16_be(&out_frame[5], s->rh_pct_x100);
+    telemetry_pack_u16_be(&out_frame[7], s->voc_raw);
+    telemetry_pack_u16_be(&out_frame[9], s->nox_raw);
+    telemetry_pack_u16_be(&out_frame[11], s->ewma_baseline);
+    out_frame[13] = s->prob_pct;
+    out_frame[14] = s->flags;
+    out_frame[15] = telemetry_crc8(out_frame, TELEMETRY_RAW_FRAME_SIZE_BYTES - 1U);
+}
+
+/**
+ * @brief Validate and unpack a 16-byte lab calibration frame.
+ * @return 1 if sync, CRC-8, and state code are valid; 0 otherwise.
+ */
+static inline int telemetry_unpack_raw_frame(const uint8_t frame[TELEMETRY_RAW_FRAME_SIZE_BYTES],
+                                             telemetry_raw_sample_t* out) {
+    if (frame == NULL || out == NULL) {
+        return 0;
+    }
+    if (frame[0] != TELEMETRY_RAW_FRAME_SYNC_BYTE) {
+        return 0;
+    }
+    if (telemetry_crc8(frame, TELEMETRY_RAW_FRAME_SIZE_BYTES - 1U) != frame[15]) {
+        return 0;
+    }
+    if (!telemetry_is_valid_state(frame[2])) {
+        return 0;
+    }
+    out->seq_id = frame[1];
+    out->state = (telemetry_state_t)frame[2];
+    out->temp_c_x100 = (int16_t)telemetry_unpack_u16_be(&frame[3]);
+    out->rh_pct_x100 = telemetry_unpack_u16_be(&frame[5]);
+    out->voc_raw = telemetry_unpack_u16_be(&frame[7]);
+    out->nox_raw = telemetry_unpack_u16_be(&frame[9]);
+    out->ewma_baseline = telemetry_unpack_u16_be(&frame[11]);
+    out->prob_pct = frame[13];
+    out->flags = frame[14];
     return 1;
 }
 

@@ -6,8 +6,9 @@ Host-side ingestion pipeline for the **Edge AI Telemetry Node**. It subscribes t
 
 * `mqtt_receiver.py` — Lightweight console monitor subscribing to `MQTT_TOPIC` (decodes 4-byte CRC-8 frames as well as UTF-8/raw test inputs).
 * `mqtt_to_timescaledb.py` — CRC-8 verifying, sequence-tracking SQL ingestion bridge writing parsed events into `telemetry_events`.
+* `mqtt_raw_dataset_logger.py` — MQTT logger for optional lab-only 16-byte `0xBB` CRC-8 calibration frames (`edge_ai/raw_train`) with live interactive `event_label` tagging (`ambient`, `cooking`, `sanitizer`, `alcohol`) to produce reproducible CSV datasets for `ml_training/train_tinyml.py`.
 * `serial_bench_logger.py` — STM32 `USART3` CSV logger (`ml_us`, `tot_us`, `T`, `RH`, `VOC`, `NOx`, `EWMA`) with Windows `winsound` disconnect/stall beep alerts and optional `--mqtt-broker` `seq_id` latency correlation (`median`/`p95` ms).
-* `docker-compose.yml` & `schema.sql` — Local TimescaleDB (`timescale/timescaledb:latest-pg16`, auto-running `schema.sql`) + Grafana stack (`grafana/grafana:latest` on `:3000`).
+* `docker-compose.yml`, `schema.sql`, & `grafana/` — Local TimescaleDB (`timescale/timescaledb:latest-pg16`, auto-running `schema.sql`) + auto-provisioned Grafana (`grafana/grafana:latest` on `:3000` with pre-configured `Edge AI TimescaleDB` datasource and `Edge AI Telemetry Node` dashboard).
 * `.env.example` — Template for MQTT broker and database environment variables.
 * `requirements.txt` — Python dependencies (`paho-mqtt`, `psycopg2-binary`, `pyserial`).
 
@@ -55,4 +56,6 @@ For bench testing without binary framing, `mqtt_to_timescaledb.py` also accepts 
    python mqtt_to_timescaledb.py
    # or log STM32 COM7 telemetry + end-to-end MQTT latency + disconnect alert beep
    python serial_bench_logger.py --port COM7 --duration-min 30 --mqtt-broker localhost
+   # or record labeled raw SHT45+SGP41 calibration CSVs (requires MODE=1 firmware build)
+   python mqtt_raw_dataset_logger.py --broker localhost --topic edge_ai/raw_train --out kitchen_run.csv
    ```

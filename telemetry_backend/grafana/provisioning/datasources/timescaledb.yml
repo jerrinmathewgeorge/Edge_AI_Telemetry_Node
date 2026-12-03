@@ -1,0 +1,18 @@
+apiVersion: 1
+
+datasources:
+  - name: Edge AI TimescaleDB
+    uid: edge-ai-timescaledb
+    type: postgres
+    access: proxy
+    url: timescaledb:5432
+    user: ${PGUSER:-postgres}
+    database: ${PGDATABASE:-postgres}
+    isDefault: true
+    editable: true
+    secureJsonData:
+      password: ${PGPASSWORD:-edge_ai_local}
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: true
