@@ -217,6 +217,11 @@ class TestTelemetryParser(unittest.TestCase):
         self.assertEqual(dash["uid"], "edge-ai-telemetry-node")
         self.assertGreaterEqual(len(dash["panels"]), 5)
 
+        lab_dash_path = Path(__file__).resolve().parent / "grafana" / "dashboards" / "edge_ai_lab_sensors.json"
+        lab_dash = json.loads(lab_dash_path.read_text(encoding="utf-8"))
+        self.assertEqual(lab_dash["uid"], "edge-ai-lab-sensors")
+        self.assertGreaterEqual(len(lab_dash["panels"]), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

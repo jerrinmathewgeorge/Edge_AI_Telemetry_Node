@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import struct
 import sys
 import threading
@@ -95,6 +96,46 @@ def _label_input_loop(state_holder: dict[str, Any], lock: threading.Lock, stop_e
         print(f"[*] Active event_label changed -> '{cmd}'")
 
 
+def _init_lab_db(args: argparse.Namespace) -> tuple[Any, Any]:
+    import psycopg2  # pylint: disable=import-outside-toplevel
+
+    pg_pass = args.pg_password or os.getenv("PGPASSWORD")
+    if not pg_pass:
+        raise RuntimeError("Set --pg-password or PGPASSWORD environment variable when using --write-db.")
+    conn = psycopg2.connect(
+        host=args.pg_host,
+        port=args.pg_port,
+        database=args.pg_db,
+        user=args.pg_user,
+        password=pg_pass,
+    )
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lab_raw_samples (
+            time          TIMESTAMPTZ NOT NULL,
+            seq_id        SMALLINT,
+            state_code    SMALLINT    NOT NULL,
+            state_label   VARCHAR(32) NOT NULL,
+            temp_c        REAL,
+            rh_pct        REAL,
+            voc_raw       INTEGER,
+            nox_raw       INTEGER,
+            ewma_baseline INTEGER,
+            prob_pct      SMALLINT,
+            event_label   VARCHAR(32)
+        );
+        """
+    )
+    conn.commit()
+    try:
+        cursor.execute("SELECT create_hypertable('lab_raw_samples', 'time', if_not_exists => TRUE);")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    return conn, cursor
+
+
 def run_raw_logger(args: argparse.Namespace) -> int:
     import paho.mqtt.client as mqtt  # pylint: disable=import-outside-toplevel
 
@@ -105,13 +146,23 @@ def run_raw_logger(args: argparse.Namespace) -> int:
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    db_conn: Any = None
+    db_cursor: Any = None
+    if args.write_db:
+        db_conn, db_cursor = _init_lab_db(args)
+        print(f"[*] Mirroring 0xBB lab samples into TimescaleDB table lab_raw_samples ({args.pg_host}:{args.pg_port})")
+
     lock = threading.Lock()
     stop_evt = threading.Event()
     label_state: dict[str, Any] = {"label": args.default_label, "last_seq": None, "rows": 0, "bad": 0}
 
-    with out_path.open("w", newline="", encoding="utf-8") as fp:
+    write_header = (not args.append) or (not out_path.exists()) or (out_path.stat().st_size == 0)
+    file_mode = "a" if args.append else "w"
+    with out_path.open(file_mode, newline="", encoding="utf-8") as fp:
         writer = csv.DictWriter(fp, fieldnames=RAW_CSV_FIELDS)
-        writer.writeheader()
+        if write_header:
+            writer.writeheader()
+            fp.flush()
 
         def on_connect(client: Any, userdata: Any, flags: Any, reason_code: Any, properties: Any = None) -> None:
             del userdata, flags, properties
@@ -125,6 +176,7 @@ def run_raw_logger(args: argparse.Namespace) -> int:
                 with lock:
                     label_state["bad"] += 1
                 return
+            now_dt = datetime.now(timezone.utc)
             with lock:
                 prev_seq = label_state["last_seq"]
                 if prev_seq is not None and parsed["seq"] != ((prev_seq + 1) & 0xFF):
@@ -134,10 +186,36 @@ def run_raw_logger(args: argparse.Namespace) -> int:
                 label_state["rows"] += 1
                 row_count = label_state["rows"]
 
-            row = {"iso_utc": datetime.now(timezone.utc).isoformat(), **parsed, "event_label": active_label}
+            row = {"iso_utc": now_dt.isoformat(), **parsed, "event_label": active_label}
             with lock:
                 writer.writerow(row)
                 fp.flush()
+                if db_cursor is not None and db_conn is not None:
+                    try:
+                        db_cursor.execute(
+                            """
+                            INSERT INTO lab_raw_samples
+                            (time, seq_id, state_code, state_label, temp_c, rh_pct, voc_raw, nox_raw, ewma_baseline, prob_pct, event_label)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                            """,
+                            (
+                                now_dt,
+                                parsed["seq"],
+                                parsed["state_code"],
+                                parsed["state"],
+                                parsed["temp_c"],
+                                parsed["rh_pct"],
+                                parsed["voc_raw"],
+                                parsed["nox_raw"],
+                                parsed["ewma_baseline"],
+                                parsed["prob_pct"],
+                                active_label[:32],
+                            ),
+                        )
+                        db_conn.commit()
+                    except Exception as exc:
+                        print(f"[!] TimescaleDB lab_raw_samples insert warning: {exc}")
+                        db_conn.rollback()
 
             print(
                 f"[{row_count:04d}][{active_label}][seq={parsed['seq']:03d} {parsed['state']}] "
@@ -168,6 +246,10 @@ def run_raw_logger(args: argparse.Namespace) -> int:
             stop_evt.set()
             client.loop_stop()
             client.disconnect()
+            if db_cursor is not None:
+                db_cursor.close()
+            if db_conn is not None:
+                db_conn.close()
 
     print(f"=== Raw Logger Summary: rows={label_state['rows']}, invalid={label_state['bad']}, csv={out_path} ===")
     return 0
@@ -179,9 +261,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=1883, help="MQTT broker port (default: 1883)")
     parser.add_argument("--topic", default="edge_ai/raw_train", help="Raw MQTT topic (default: edge_ai/raw_train)")
     parser.add_argument("--out", default="", help="Output CSV path")
+    parser.add_argument("--append", action="store_true", help="Append to existing --out CSV instead of overwriting")
     parser.add_argument("--duration-min", type=float, default=0.0, help="Stop after N minutes (0=until quit)")
     parser.add_argument("--default-label", default="ambient", help="Initial event_label (default: ambient)")
     parser.add_argument("--no-interactive", action="store_true", help="Disable stdin interactive label switching")
+    parser.add_argument("--write-db", action="store_true", help="Also mirror frames into TimescaleDB lab_raw_samples")
+    parser.add_argument("--pg-host", default=os.getenv("PGHOST", "localhost"), help="TimescaleDB host")
+    parser.add_argument("--pg-port", type=int, default=int(os.getenv("PGPORT", "5432")), help="TimescaleDB port")
+    parser.add_argument("--pg-db", default=os.getenv("PGDATABASE", "postgres"), help="TimescaleDB database")
+    parser.add_argument("--pg-user", default=os.getenv("PGUSER", "postgres"), help="TimescaleDB user")
+    parser.add_argument("--pg-password", default="", help="TimescaleDB password (or PGPASSWORD env var)")
     return parser
 
 
