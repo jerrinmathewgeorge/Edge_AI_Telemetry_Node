@@ -6,13 +6,14 @@ datasources:
     type: postgres
     access: proxy
     url: timescaledb:5432
-    user: ${PGUSER:-postgres}
-    database: ${PGDATABASE:-postgres}
+    user: $PGUSER
+    database: $PGDATABASE
     isDefault: true
     editable: true
     secureJsonData:
-      password: ${PGPASSWORD:-edge_ai_local}
+      password: $PGPASSWORD
     jsonData:
+      database: $PGDATABASE
       sslmode: disable
       postgresVersion: 1600
       timescaledb: true
