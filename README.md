@@ -2,8 +2,8 @@
 
 **Project Status:**
 - **Phase 1 — Host-Verified Scaffolds, DSP & TinyML Training (Completed):** Dual-MCU architecture, Python MQTT/TimescaleDB ingestion pipeline (4-byte CRC-8 framed state parser), ESP-IDF UART-to-MQTT gateway, zero-heap C++17 STM32 firmware modules (`StaticRingBuffer`, `EwmaBaselineFilter`, `tinyml_classifier.h`, Sensirion SHT45/SGP41 codec), reproducible training & quantization pipeline (`ml_training/train_tinyml.py`), and ASan/UBSan C++17 host tests (`test_pipeline`, `test_sensor_pipeline`, `test_tinyml`).
-- **Phase 2 — End-to-End Target Silicon & Telemetry Pipeline (Completed & Verified):** Full hardware loop (`SHT45+SGP41` → `STM32F303ZE` `I2C1` DMA + `EWMA` + quantized `INT8` TinyML → 4-byte CRC-8 `UART4` → `ESP32` Wi-Fi gateway → `Mosquitto` MQTT → `TimescaleDB` PG16 + `Grafana` Docker stack) verified live: **`ml=140 us` (`tot=511 us`)** under `Release (-Os)`, **`104.58 ms` median / `127.13 ms` p95** `STM32→MQTT` latency (**`61/61` frames, `0` CRC errors**), **`79` persisted TimescaleDB rows**, and verified physical `PB9` disconnect **`0xFF SENSOR_FAULT` → automatic `I2C1` DMA bus recovery**.
-- **Phase 3 — Future Roadmap:** STM32 GPIO wake-pin control for ESP32 deep-sleep power gating (`Wake-on-Anomaly`) and portable battery kitchen deployment for controlled cooking VOC/NOx plume trials.
+- **Phase 2 — End-to-End Target Silicon & 18+ Hour Real-Silicon Validation (Completed & Verified):** Full hardware loop (`SHT45+SGP41` → `STM32F303ZE` `I2C1` DMA + `EWMA` + quantized `INT8` TinyML → 4-byte CRC-8 `UART4` → `ESP32` Wi-Fi gateway → `Mosquitto` MQTT → `TimescaleDB` PG16 + `Grafana` Docker stack) verified live: **`ml=140 us` (`tot=511 us`)** under `Release (-Os)`, **`12.18 ms` median / `18.07 ms` p95** `STM32→MQTT` latency (`8.6×` speedup over initial `104.58 ms` polling via `UART_DATA` FreeRTOS event queue, `4f215e0`), physical `PB9` disconnect **`0xFF SENSOR_FAULT` → automatic `I2C1` DMA bus recovery**, and **18+ hour real-silicon capture (`65,322` rows / `65,163` warmed-up)** with **`0.000%` ambient FPR** across `RH 63.76%–77.17%` plus **`96` live sanitizer `ANOMALY (0x01)` frames (`51%–100%` confidence, `-3,194` ticks)**.
+- **Phase 3 — Future Roadmap:** STM32 GPIO wake-pin control for ESP32 deep-sleep power gating (`Wake-on-Anomaly`), optional `ewma_alpha` tuning (`0.05 → 0.01/0.005`) with real-plume retraining on the captured cooking/sanitizer dataset, and an ESP32 UART-silence timeout heartbeat (`> 5s`).
 
 ## Overview
 This project is a heterogeneous, dual-MCU edge telemetry architecture designed for Cyber-Physical Systems (CPS) and Smart City infrastructure. It pairs an ARM Cortex-M4F (STM32 Nucleo-F303ZE) for hard real-time signal processing with an ESP32 network coprocessor.
@@ -63,7 +63,7 @@ graph TD
 | `Release (-Os)` | `Float32` | `5652 B` | `571 B` (`44+527`) | `26728 / 132 / 3684 B` | `0` (verified via `nm`) |
 | `Release (-Os)` | `INT8` | **`5479 B`** | **`571 B`** (`44+527`) | **`26552 / 132 / 3684 B`** | **`0` (verified via `nm`)** |
 
-### 2. Drift Ablation & Quantization Parity (Held-Out Synthetic Test Split, 14,096 Samples)
+### 2. Drift Ablation & Quantization Parity `[Synthetic Benchmark]` (Held-Out Synthetic Test Split, 14,096 Samples)
 | Pipeline | Accuracy | F1 | Diurnal Drift FPR | Sample Recall | Plume Event Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Static Raw VOC Threshold | `39.93%` | `10.54%` | `57.851%` | `71.49%` | `85.56%` |
@@ -71,25 +71,47 @@ graph TD
 | EWMA + TinyML `Float32` (`5→16→8→2`) | `96.96%` | `74.90%` | **`0.000%`** | `91.69%` | **`98.89%`** |
 | EWMA + TinyML `INT8` (`5→16→8→2`) | **`97.09%`** | **`75.74%`** | **`0.000%`** | `91.69%` | **`98.89%`** *(99.808% parity with Float32)* |
 
-### 3. Live Target Silicon Timing (`NUCLEO-F303ZE`, `DWT->CYCCNT` @ `72 MHz`)
+### 3. Live Target Silicon Timing `[Live Silicon]` (`NUCLEO-F303ZE`, `DWT->CYCCNT` @ `72 MHz`)
 Captured over ST-LINK VCP (`COM7` @ `115200` baud) running steady 1 Hz environmental acquisition (`SHT45` + `SGP41`):
 - **`Release (-Os)` `INT8`:**
   - **TinyML `INT8` Inference (`extract_features` + `5→16→8→2` MLP):** **`140 us`** (`median = 140.0 us`, `p95 = 140.0 us`, `max = 140–141 us`, **`~2.9×` speedup** over `-O0`, **> 7.1 kHz** compute headroom).
   - **Full Pipeline Cycle (SGP41 Decode + `StaticRingBuffer` + `EWMA` + `TinyML` + 4-byte CRC-8 `UART4` TX):** **`511 us`** (`0.51 ms` CPU time per 1 Hz cycle).
 - **`Debug (-O0)` `INT8` baseline:** `ml = 408 us` (`max = 409 us`), `tot = 797–798 us` (`0` false alarms over 202 consecutive cycles).
 
-### 4. End-to-End Dual-MCU, Fault Recovery & TimescaleDB Benchmarks
+### 4. End-to-End Dual-MCU, Gateway Latency & Fault Recovery `[Live Silicon]`
 - **Full Hardware Loop Verified Live:** `SHT45 (0x44) + SGP41 (0x59)` → `STM32F303ZE` (`Release -Os INT8`) → `UART4` (`115200` baud) → `ESP32 DevKit V1` (`192.168.1.2`, Wi-Fi) → `Mosquitto` (`192.168.1.4:1883`, `edge_ai/telemetry`) → `mqtt_to_timescaledb.py` → `TimescaleDB` (`PostgreSQL 16` + `Grafana 13.1.1`).
-- **60-Second Concurrent Serial + MQTT Capture (`serial_bench_logger.py`):** **`61/61` matched frames (`100%`)**, **`0` invalid CRC-8 frames** (`invalid_mqtt = 0`), **`0` false alarms** (`NORMAL 0x00`), **`STM32 → MQTT` latency: `median = 104.58 ms`, `p95 = 127.13 ms`** (measured with `USART3` 8N1 serial print-time compensation; LAN ICMP ping `4–9 ms`).
-- **TimescaleDB Ingestion Verification:** **`79/79`** consecutive 1 Hz rows (`seq_id 0..78`, zero sequence gaps) persisted to `telemetry_events`.
-- **Live Physical `I2C1` Fault Injection & Auto-Recovery:** Physically disconnecting sensor `SDA` (`PB9`) for 3 seconds immediately emitted `[FAULT] UART4=[AA .. FF ..] I2C_err=0x02` (`0xFF SENSOR_FAULT`) and triggered `[I2C1] Bus/DMA auto-recovery complete`; replugging `PB9` automatically restored clean `SGP41` acquisition at `[WARMUP 1/20]` (`0x02`) with EWMA baseline reset and **zero manual MCU reset**.
+- **Gateway Latency Reduction (`8.6×` Speedup, `4f215e0`):**
+  - *Initial `100 ms` UART Polling Baseline (`deaffb6`, 60s concurrent capture):* **`61/61` matched frames (`100%`)**, `invalid_mqtt = 0`, **`STM32 → MQTT` latency: `median = 104.58 ms`, `p95 = 127.13 ms`** (`79/79` zero-gap rows persisted to `telemetry_events`).
+  - *Interrupt-Driven FreeRTOS `UART_DATA` Event Queue (`4f215e0`):* Replaced the `100 ms` poll loop with an interrupt-driven UART event queue, cutting live `STM32 → MQTT` latency to **`median = 12.18 ms`, `p95 = 18.07 ms`** (`8.6×` median reduction; LAN ICMP ping `4–9 ms`).
+- **Live Physical `I2C1` Fault Injection & Auto-Recovery (`78cb53e`):** Physically disconnecting sensor `SDA` (`PB9`) for 3 seconds immediately emitted `[FAULT] UART4=[AA .. FF ..] I2C_err=0x02` (`0xFF SENSOR_FAULT`) and triggered `[I2C1] Bus/DMA auto-recovery complete`; replugging `PB9` automatically restored clean `SGP41` acquisition at `[WARMUP 1/20]` (`0x02`) with EWMA baseline reset and **zero manual MCU reset**.
 
-*(Phase 3 multi-hour kitchen VOC plume ablation & ESP32 `Wake-on-Anomaly` power gating queued next.)*
+### 5. Real-Silicon 18+ Hour Endurance & Plume Validation `[Live Silicon]`
+A continuous multi-room capture (`65,322` total rows spanning `2026-12-07 15:42:27 IST` → `2026-12-08 19:02:22 IST`; `65,067 NORMAL`, `96 ANOMALY`, `159 CALIBRATING`, **`0` empty fields, `0` zero-VOC rows**) was logged on target `STM32F303ZE` (`Release -Os INT8`, `ewma_alpha = 0.05`) using `MODE=1` `0xBB` lab diagnostic frames:
+
+| Segment | Window (IST) | Rows (`Warm`) | Environment / Event | Max `\|VOC - EWMA\|` | Live `ANOMALY (0x01)` |
+| :--- | :--- | :---: | :--- | :---: | :---: |
+| **1. Hall / Dining Ambient** | `12-07 15:42–21:02` | `19,202` (`19,202`) | `RH 63.94–71.51%`, `T 31.05–31.77°C` | `78` ticks | **`0`** (`0.000%` FPR) |
+| **T. Relocation & Re-seat** | `12-07 21:02–22:27` | `728` (`643`) | Room move + Qwiic cable re-seat | `1,156` *(warmup)* | **`0`** |
+| **2. Overnight Calm Kitchen** | `12-07 22:27–04:00` | `18,178` (`18,153`) | `RH 69.65–75.40%`, `T 30.31–31.24°C` | `93` ticks | **`0`** (`0.000%` FPR) |
+| **3. Morning Kitchen Cooking** | `12-08 04:00–09:54` | `20,045` (`20,045`) | Diffused cooking plumes (`06:51`, `07:10`) | `297` ticks | **`0`** *(see boundary note)* |
+| **4. Other Room Calm** | `12-08 10:22–10:56` | `2,029` (`1,985`) | Post-relocation baseline (`RH ~67–80%`) | `531` *(post-boot)* | **`0`** (`0.000%` FPR) |
+| **5. Live Sanitizer Plume** | `12-08 10:56–11:06` | `590` (`586`) | Direct alcohol/sanitizer vapor + clearing gust | **`3,194` ticks** (`-3,194`) | **`96`** (`51%–100%` conf.) |
+| **6. Post-Recovery Ambient** | `12-08 11:06–19:02` | `4,550` (`4,549`) | Passive continued ambient recovery | `561` *(tail/gust)* | **`0`** (`0.000%` FPR) |
+
+- **Endurance & Quantization Parity:** Across all `43,889` warmed-up clean ambient frames (and all `64,577` warmed-up non-sanitizer frames spanning `RH 63.76%–77.17%`, `T 29.40°C–31.91°C`), the STM32 `INT8` pipeline produced **`0` false alarms (`0.000%` FPR)**. Read-only offline evaluation (`ml_training/train_tinyml.py --eval-real-csv`) across `65,303` valid CSV samples confirmed **`99.983%` Float32 vs. INT8 prediction agreement** with the current weights untouched.
+- **Honest Sensitivity Boundary & EWMA Behavior:** While the SGP41 clearly tracked diffused morning cooking plumes (`|VOC - EWMA| = 271–297` ticks — `~3×` above the `≤ 93`-tick quiet ambient ceiling), the deployed `INT8` weights remained `NORMAL` because they were trained on stronger synthetic chemical bursts (`650..15,000` ticks) at `ewma_alpha = 0.05`. By contrast, direct sanitizer/alcohol vapor (`minVOC = 27,180`, `-3,194`-tick peak residual) triggered **`96` live `ANOMALY (0x01)` frames** up to **`100%` confidence**, followed by expected EWMA baseline adaptation over ~30–60 s under sustained exposure and a clearing-gust transient (`-925` ticks at `11:05:01 IST`).
+
+![18-Hour Real-Silicon Endurance](docs/images/real_silicon_18h_endurance.png)
+
+![Live Sanitizer Plume Zoom](docs/images/sanitizer_plume_zoom.png)
+
+![Sensitivity Boundary & Gateway Latency](docs/images/sensitivity_boundary_ablation.png)
 
 ## Repository Layout
 
 * `stm32_firmware/` — Zero-heap C++17 headers (`telemetry_protocol.h`, `ring_buffer.h`, `ewma_filter.h`, `sensirion_codec.h`, `sensor_pipeline.h`, `tinyml_classifier.h`, `tinyml_model_weights.h`), STM32CubeIDE target project (`CUBE_EDGE_AI_/`), and host `g++` tests (`tests/test_pipeline.cpp`, `tests/test_sensor_pipeline.cpp`, `tests/test_tinyml.cpp`).
-* `ml_training/` — Reproducible Python training, symmetric per-layer INT8 quantization, and held-out drift ablation (`train_tinyml.py`, `benchmark_results.json`).
+* `ml_training/` — Reproducible Python training, symmetric per-layer INT8 quantization, held-out drift ablation (`train_tinyml.py`, `benchmark_results.json`), and real-silicon telemetry plotter (`plot_real_telemetry.py`).
+* `docs/images/` — Auto-generated real-silicon telemetry endurance, sanitizer zoom, and latency/sensitivity figures.
 * `esp32_gateway/` — ESP-IDF UART-to-MQTT coprocessor firmware (`UART_NUM_2` stream framer → Mosquitto MQTT).
 * `telemetry_backend/` — Python `paho-mqtt` subscriber, TimescaleDB ingestion bridge, and SQL schema (`telemetry_events`).
 
