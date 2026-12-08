@@ -92,9 +92,9 @@ A continuous multi-room capture (`65,322` total rows spanning `2026-12-07 15:42:
 | :--- | :--- | :---: | :--- | :---: | :---: |
 | **1. Hall / Dining Ambient** | `12-07 15:42–21:02` | `19,202` (`19,202`) | `RH 63.94–71.51%`, `T 31.05–31.77°C` | `78` ticks | **`0`** (`0.000%` FPR) |
 | **T. Relocation & Re-seat** | `12-07 21:02–22:27` | `728` (`643`) | Room move + Qwiic cable re-seat | `1,156` *(warmup)* | **`0`** |
-| **2. Overnight Calm Kitchen** | `12-07 22:27–04:00` | `18,178` (`18,153`) | `RH 69.65–75.40%`, `T 30.31–31.24°C` | `93` ticks | **`0`** (`0.000%` FPR) |
+| **2. Overnight Calm Kitchen** | `12-07 22:27–04:00` | `18,178` (`18,153`) | `RH 69.65–75.40%`, `T 30.31–31.20°C` | `93` ticks | **`0`** (`0.000%` FPR) |
 | **3. Morning Kitchen Cooking** | `12-08 04:00–09:54` | `20,045` (`20,045`) | Diffused cooking plumes (`06:51`, `07:10`) | `297` ticks | **`0`** *(see boundary note)* |
-| **4. Other Room Calm** | `12-08 10:22–10:56` | `2,029` (`1,985`) | Post-relocation baseline (`RH ~67–80%`) | `531` *(post-boot)* | **`0`** (`0.000%` FPR) |
+| **4. Other Room Calm** | `12-08 10:22–10:56` | `2,029` (`1,985`) | Post-relocation baseline (`RH 66.82–68.61%`, `T 29.75–30.30°C`) | `531` *(post-boot)* | **`0`** (`0.000%` FPR) |
 | **5. Live Sanitizer Plume** | `12-08 10:56–11:06` | `590` (`586`) | Direct alcohol/sanitizer vapor + clearing gust | **`3,194` ticks** (`-3,194`) | **`96`** (`51%–100%` conf.) |
 | **6. Post-Recovery Ambient** | `12-08 11:06–19:02` | `4,550` (`4,549`) | Passive continued ambient recovery | `561` *(tail/gust)* | **`0`** (`0.000%` FPR) |
 
